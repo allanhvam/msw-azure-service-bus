@@ -12,6 +12,10 @@
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
+    },
+    "./tcp": {
+      "types": "./dist/tcp/index.d.ts",
+      "import": "./dist/tcp/index.js"
     }
   },
   "files": [
@@ -59,5 +63,10 @@
   },
   "peerDependencies": {
     "msw": "^2.12.10"
+  },
+  "peerDependenciesMeta": {
+    "msw": {
+      "optional": true
+    }
   }
 }

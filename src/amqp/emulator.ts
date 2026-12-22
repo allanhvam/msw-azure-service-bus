@@ -734,7 +734,7 @@ export class AmqpProtocolEmulator {
     }
   }
 
-  private flushEligibleReceivers(connection: EmulatorConnection, client: ClientConnection): void {
+  private flushConnectionReceivers(connection: EmulatorConnection, client: ClientConnection): void {
     for (const link of connection.linksByHandle.values()) {
       if (!link.role) {
         continue;
@@ -748,9 +748,22 @@ export class AmqpProtocolEmulator {
     }
   }
 
-  createConnection(connectionId: string): void {
+  private flushEligibleReceivers(connection: EmulatorConnection, client: ClientConnection): void {
+    this.flushConnectionReceivers(connection, client);
+
+    for (const other of this.connections.values()) {
+      if (other === connection || !other.client || !this.canSendFrames(other)) {
+        continue;
+      }
+
+      this.flushConnectionReceivers(other, other.client);
+    }
+  }
+
+  createConnection(connectionId: string, client?: ClientConnection): void {
     this.connections.set(connectionId, {
       id: connectionId,
+      client,
       transportState: "START",
       nextDeliveryId: 0,
       nextOutboundDeliveryIdByChannel: new Map<number, number>(),
@@ -1335,6 +1348,8 @@ export class AmqpProtocolEmulator {
       return;
     }
 
+    connection.client = client;
+
     if (connection.transportState === "CLOSE_SENT" || connection.transportState === "END") {
       return;
     }
@@ -1345,6 +1360,11 @@ export class AmqpProtocolEmulator {
     }
 
     if (!frame) {
+      return;
+    }
+
+    // Empty AMQP frames (size 8, doff 2, empty body) are valid idle heartbeats.
+    if (frame.type === 0 && frame.body.length === 0) {
       return;
     }
 

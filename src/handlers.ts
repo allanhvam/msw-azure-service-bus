@@ -1,9 +1,9 @@
 import { ws } from "msw";
-import { AmqpProtocolEmulator } from "./amqp/emulator.js";
 import { parseServiceBusAmqpRequest, toBytes } from "./amqp/frame.js";
 import type { AmqpPerformative } from "./amqp/types/protocol.js";
-import type { QueueMessage } from "./amqp/types/emulator.js";
-import type { ServiceBusTier } from "./amqp/types/ServiceBusTier.js";
+import { createServiceBusEmulator, type ServiceBusOptions } from "./emulator.js";
+
+export type { ServiceBusOptions } from "./emulator.js";
 
 export type ServiceBusAmqpRequest = {
   timestamp: string;
@@ -22,56 +22,35 @@ export type ServiceBusAmqpRequest = {
   };
 };
 
-export type ServiceBusOptions = {
-  verbose?: boolean;
-  lockDurationInMs?: number;
-  maxDeliveryCount?: number;
-  /**
-   * Namespace SKU tier used to apply tier-specific quotas (for example max message size).
-   * Defaults to `"basic"` when omitted.
-   *
-   * @see https://learn.microsoft.com/en-us/azure/service-bus-messaging/service-bus-quotas
-   */
-  tier?: ServiceBusTier;
-};
-
-const mockQueues = new Map<string, QueueMessage[]>();
-const amqpEmulator = new AmqpProtocolEmulator(mockQueues);
-
 export function handlers({ options = {} }: { options?: ServiceBusOptions } = {}) {
-  const { verbose = false, lockDurationInMs = 60_000, maxDeliveryCount = 10, tier = "basic" } = options;
-
-  amqpEmulator.reset();
-  amqpEmulator.setOptions({
-    debugEnabled: verbose,
-    lockDurationInMs,
-    maxDeliveryCount,
-    tier,
-  });
+  const targetEmulator = createServiceBusEmulator(options);
 
   const serviceBusWs = ws.link(/^wss:\/\/.*\/\$servicebus\/websocket(?:\?.*)?$/);
 
   return [
     serviceBusWs.addEventListener("connection", ({ client }) => {
-      const connectionId = `${Date.now()}-${Math.random().toString(16).slice(2)}`;
-      amqpEmulator.createConnection(connectionId);
+      const session = targetEmulator.attachClient(client);
 
       client.addEventListener("message", async ({ data }) => {
         const bytes = await toBytes(data);
-        const parsedRequest = parseServiceBusAmqpRequest(data, bytes);
+        if (!bytes) {
+          return;
+        }
 
-        const amqpRequest: ServiceBusAmqpRequest = {
-          timestamp: new Date().toISOString(),
-          connectionUrl: client.url.toString(),
-          messageType: parsedRequest.messageType,
-          byteLength: parsedRequest.byteLength,
-          hexPreview: parsedRequest.hexPreview,
-          textPreview: parsedRequest.textPreview,
-          bodyText: parsedRequest.bodyText,
-          frame: parsedRequest.frame,
-        };
-
+        const verbose = targetEmulator.verbose;
         if (verbose) {
+          const parsedRequest = parseServiceBusAmqpRequest(data, bytes);
+          const amqpRequest: ServiceBusAmqpRequest = {
+            timestamp: new Date().toISOString(),
+            connectionUrl: client.url.toString(),
+            messageType: parsedRequest.messageType,
+            byteLength: parsedRequest.byteLength,
+            hexPreview: parsedRequest.hexPreview,
+            textPreview: parsedRequest.textPreview,
+            bodyText: parsedRequest.bodyText,
+            frame: parsedRequest.frame,
+          };
+
           console.log("[MSW ServiceBus] AMQP request", {
             messageType: amqpRequest.messageType,
             byteLength: amqpRequest.byteLength,
@@ -82,19 +61,14 @@ export function handlers({ options = {} }: { options?: ServiceBusOptions } = {})
           });
         }
 
-        amqpEmulator.handleMessage(connectionId, client, bytes, parsedRequest.parsedFrame);
-
-        if (verbose) {
-          console.log("Message observed:");
-          console.dir(amqpRequest);
-        }
+        session.handleChunk(bytes);
       });
 
       client.addEventListener("close", () => {
-        amqpEmulator.removeConnection(connectionId);
+        session.disconnect();
 
-        if (verbose) {
-          console.log("[MSW ServiceBus] connection closed", { connectionId });
+        if (targetEmulator.verbose) {
+          console.log("[MSW ServiceBus] connection closed", { connectionId: session.connectionId });
         }
       });
     }),

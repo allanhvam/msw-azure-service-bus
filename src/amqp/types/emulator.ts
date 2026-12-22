@@ -1,3 +1,5 @@
+import type { ClientConnection } from "../emulator/client.js";
+
 export type QueueMessage = {
   messageId: string;
   body: unknown;
@@ -76,6 +78,7 @@ export type ConnectionTransportState =
 
 export type EmulatorConnection = {
   id: string;
+  client?: ClientConnection;
   transportState: ConnectionTransportState;
   protocolId?: number;
   nextDeliveryId: number;

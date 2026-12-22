@@ -64,3 +64,28 @@ The `handlers` function accepts an `options` object:
 - `verbose` (`boolean`): Enables emulator request logging (default: `false`)
 - `lockDurationInMs` (`number`): Lock duration for emulated queue messages (default: `60000`)
 - `maxDeliveryCount` (`number`): Max delivery attempts before dead-letter behavior (default: `10`)
+- `tier` (`"basic" | "standard" | "premium"`): Namespace tier for message-size quotas (default: `"basic"`)
+
+## Raw AMQP TCP Server (`msw-azure-service-bus/tcp`)
+
+For external processes or SDKs that connect over raw AMQP TCP (`UseDevelopmentEmulator=true`, e.g. .NET `Azure.Messaging.ServiceBus` or `@azure/service-bus` without `webSocketOptions`), use the `msw-azure-service-bus/tcp` subpath export. It talks directly to the emulator without needing MSW:
+
+```ts
+import { ServiceBusClient } from "@azure/service-bus";
+import { createTcpServer } from "msw-azure-service-bus/tcp";
+
+const server = await createTcpServer({
+	host: "127.0.0.1",
+	port: 5672, // or 0 for an ephemeral port in parallel tests
+});
+
+// "Endpoint=sb://127.0.0.1:5672/;SharedAccessKeyName=...;SharedAccessKey=...;UseDevelopmentEmulator=true;"
+const client = new ServiceBusClient(server.connectionString);
+
+const sender = client.createSender("orders");
+await sender.sendMessages({ messageId: "1", body: "hello" });
+await sender.close();
+
+await client.close();
+await server.close();
+```
