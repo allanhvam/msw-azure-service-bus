@@ -29,6 +29,8 @@ function parseDescribedList(bytes: Uint8Array): ParsedDescribedList | undefined 
   };
 }
 
+const SESSION_FILTER_KEY = "com.microsoft:session-filter";
+
 function parseAddressFromTerminus(value: unknown): string | undefined {
   if (!value || typeof value !== "object") {
     return undefined;
@@ -40,6 +42,33 @@ function parseAddressFromTerminus(value: unknown): string | undefined {
   }
 
   return typeof terminus.value[0] === "string" ? terminus.value[0] : undefined;
+}
+
+function parseSessionFilterFromTerminus(value: unknown): { hasSessionFilter: boolean; sessionFilter?: string } {
+  if (!value || typeof value !== "object") {
+    return { hasSessionFilter: false };
+  }
+
+  const terminus = value as { value?: unknown };
+  if (!Array.isArray(terminus.value) || terminus.value.length <= 7) {
+    return { hasSessionFilter: false };
+  }
+
+  const filters = terminus.value[7];
+  if (!filters || typeof filters !== "object" || Array.isArray(filters)) {
+    return { hasSessionFilter: false };
+  }
+
+  const filterRecord = filters as Record<string, unknown>;
+  if (!(SESSION_FILTER_KEY in filterRecord)) {
+    return { hasSessionFilter: false };
+  }
+
+  const raw = filterRecord[SESSION_FILTER_KEY];
+  return {
+    hasSessionFilter: true,
+    sessionFilter: typeof raw === "string" ? raw : undefined,
+  };
 }
 
 export function parseAttachFrame(body: Uint8Array): ParsedAttach | undefined {
@@ -58,6 +87,7 @@ export function parseAttachFrame(body: Uint8Array): ParsedAttach | undefined {
 
   const sourceAddress = parseAddressFromTerminus(source) ?? ((role === true && normalizedEntity) ? normalizedEntity : undefined);
   const targetAddress = parseAddressFromTerminus(target) ?? ((role === false && normalizedEntity) ? normalizedEntity : undefined);
+  const { hasSessionFilter, sessionFilter } = parseSessionFilterFromTerminus(source);
 
   return {
     name: linkName,
@@ -67,6 +97,8 @@ export function parseAttachFrame(body: Uint8Array): ParsedAttach | undefined {
     rcvSettleMode: typeof rcvSettleMode === "number" ? rcvSettleMode : undefined,
     sourceAddress,
     targetAddress,
+    hasSessionFilter: hasSessionFilter || undefined,
+    sessionFilter,
   };
 }
 

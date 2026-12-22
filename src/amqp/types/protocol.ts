@@ -50,6 +50,8 @@ export type ParsedAttach = {
   rcvSettleMode?: number;
   sourceAddress?: string;
   targetAddress?: string;
+  hasSessionFilter?: boolean;
+  sessionFilter?: string;
 };
 
 export type ParsedTransfer = {

@@ -2,7 +2,7 @@
 
 TypeScript Azure Service Bus WebSocket AMQP emulator for local testing with MSW
 
-> Disclaimer: Primarily coded by Codex and Opus, the emulator is not feature complete, eg there is no support for topics/subscriptions.
+> Disclaimer: Primarily coded by Codex and Opus; supports queues, topics & subscriptions (fan-out), message sessions, `ServiceBusAdministrationClient`, and both MSW WebSockets and raw AMQP TCP.
 
 ## Usage
 

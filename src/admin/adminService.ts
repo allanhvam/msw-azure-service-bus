@@ -558,6 +558,7 @@ export function createServiceBusAdminService(protocol: AmqpProtocolEmulator): Se
         const base = existing ?? defaultSubscriptionRecord(topicName, subscriptionName);
         const updated = applySubscriptionXml(base, body);
         subMap.set(subscriptionName, updated);
+        protocol.registerSubscription(topicName, subscriptionName);
 
         if (!existing) {
           const ruleMapKey = subscriptionRuleKey(topicName, subscriptionName);
@@ -590,7 +591,7 @@ export function createServiceBusAdminService(protocol: AmqpProtocolEmulator): Se
         const { counts } = queueCounts(subPath);
         subMap.delete(subscriptionName);
         rules.delete(subscriptionRuleKey(topicName, subscriptionName));
-        protocol.deleteEntityData(subPath);
+        protocol.unregisterSubscription(topicName, subscriptionName);
         return makeResponse(200, ATOM_ENTRY_CONTENT_TYPE, serializeSubscriptionEntry(subId, existing, counts));
       }
     }
@@ -617,6 +618,7 @@ export function createServiceBusAdminService(protocol: AmqpProtocolEmulator): Se
         const base = existingTopic ?? defaultTopicRecord(decodedPath);
         const updated = applyTopicXml(base, body);
         topics.set(decodedPath, updated);
+        protocol.registerTopic(decodedPath);
         if (!subscriptions.has(decodedPath)) {
           subscriptions.set(decodedPath, new Map());
         }
@@ -691,7 +693,7 @@ export function createServiceBusAdminService(protocol: AmqpProtocolEmulator): Se
 
         subscriptions.delete(decodedPath);
         topics.delete(decodedPath);
-        protocol.deleteEntityData(decodedPath);
+        protocol.unregisterTopic(decodedPath);
         return makeResponse(
           200,
           ATOM_ENTRY_CONTENT_TYPE,

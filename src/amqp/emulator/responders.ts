@@ -16,11 +16,48 @@ import {
   toArrayBuffer,
 } from "../codec.js";
 import { encodeCbsResponseMessage, encodeManagementResponseMessage } from "../messages/amqpValidation.js";
+import type { ManagementResponseOptions } from "../messages/amqpMessageEncode.js";
 import type { ClientConnection } from "./client.js";
 
 const textEncoder = new TextEncoder();
 
 const CONTAINER_ID = "msw-servicebus-emulator";
+const SESSION_FILTER_SYMBOL = "com.microsoft:session-filter";
+const LOCKED_UNTIL_UTC_SYMBOL = "com.microsoft:locked-until-utc";
+const DOTNET_EPOCH_TICKS = 621355968000000000n;
+
+function encodeSignedLong(value: bigint): Uint8Array {
+  const bytes = new Uint8Array(9);
+  bytes[0] = 0x81;
+  new DataView(bytes.buffer).setBigInt64(1, value, false);
+  return bytes;
+}
+
+function encodeSymbolMap(entries: Array<[string, Uint8Array]>): Uint8Array {
+  const encoded = entries.flatMap(([key, value]) => [encodeSymbol(key), value]);
+  const body = concatBytes(...encoded);
+  const count = entries.length * 2;
+
+  if (body.length <= 0xfe && count <= 0xff) {
+    return concatBytes(new Uint8Array([0xc1, body.length + 1, count]), body);
+  }
+
+  const size = body.length + 4;
+  return concatBytes(
+    new Uint8Array([
+      0xd1,
+      (size >>> 24) & 0xff,
+      (size >>> 16) & 0xff,
+      (size >>> 8) & 0xff,
+      size & 0xff,
+      (count >>> 24) & 0xff,
+      (count >>> 16) & 0xff,
+      (count >>> 8) & 0xff,
+      count & 0xff,
+    ]),
+    body,
+  );
+}
 
 export function sendBinary(client: ClientConnection, bytes: Uint8Array): void {
   client.send(toArrayBuffer(bytes));
@@ -180,11 +217,17 @@ export function sendSaslOutcome(client: ClientConnection): void {
   sendBinary(client, encodeAmqpFrame(0, performative, 1));
 }
 
+export type AttachSessionOptions = {
+  sessionId: string;
+  lockedUntilMs: number;
+};
+
 export function sendAttachResponse(
   client: ClientConnection,
   channel: number,
   attach: ParsedAttach,
   maxMessageSizeBytes: number,
+  session?: AttachSessionOptions,
 ): void {
   const handleValue = attach.handle ?? 0;
   const responseRole = !(attach.role ?? false);
@@ -200,6 +243,9 @@ export function sendAttachResponse(
     "amqp:released:list",
     "amqp:modified:list",
   ]);
+  const sourceFilter = session
+    ? encodeSymbolMap([[SESSION_FILTER_SYMBOL, encodeString(session.sessionId)]])
+    : encodeNull();
 
   const source = sourceAddress
     ? encodeDescribedList(0x28, [
@@ -210,7 +256,7 @@ export function sendAttachResponse(
       encodeBoolean(false),
       encodeNull(),
       encodeNull(),
-      encodeNull(),
+      sourceFilter,
       defaultReleasedOutcome,
       supportedOutcomes,
       encodeNull(),
@@ -229,7 +275,7 @@ export function sendAttachResponse(
     ])
     : encodeNull();
 
-  const performative = encodeDescribedList(0x12, [
+  const fields: Uint8Array[] = [
     encodeString(attach.name ?? "msw-link"),
     encodeUInt(handleValue),
     encodeBoolean(responseRole),
@@ -241,7 +287,18 @@ export function sendAttachResponse(
     encodeNull(),
     encodeNull(),
     encodeULong(maxMessageSizeBytes),
-  ]);
+  ];
+
+  if (session) {
+    const lockedUntilTicks = BigInt(session.lockedUntilMs) * 10_000n + DOTNET_EPOCH_TICKS;
+    fields.push(
+      encodeNull(),
+      encodeNull(),
+      encodeSymbolMap([[LOCKED_UNTIL_UTC_SYMBOL, encodeSignedLong(lockedUntilTicks)]]),
+    );
+  }
+
+  const performative = encodeDescribedList(0x12, fields);
 
   sendBinary(client, encodeAmqpFrame(channel, performative));
 }
@@ -289,6 +346,14 @@ export function sendManagementResponseTransfer(
   senderHandle: number,
   deliveryId: number,
   correlationId: unknown,
+  options?: ManagementResponseOptions,
 ): void {
-  sendResponseTransfer(client, channel, senderHandle, deliveryId, "mgmt", encodeManagementResponseMessage(correlationId));
+  sendResponseTransfer(
+    client,
+    channel,
+    senderHandle,
+    deliveryId,
+    "mgmt",
+    encodeManagementResponseMessage(correlationId, options),
+  );
 }

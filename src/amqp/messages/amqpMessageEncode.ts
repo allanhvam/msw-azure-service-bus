@@ -253,16 +253,28 @@ export function encodeCbsResponseMessage(correlationId: unknown): Uint8Array {
   return encodeMessageWithSections(cbsMessage);
 }
 
-export function encodeManagementResponseMessage(correlationId: unknown): Uint8Array {
+export type ManagementResponseOptions = {
+  statusCode?: number;
+  statusDescription?: string;
+  body?: unknown;
+};
+
+export function encodeManagementResponseMessage(
+  correlationId: unknown,
+  options: ManagementResponseOptions = {},
+): Uint8Array {
+  const statusCode = options.statusCode ?? 200;
+  const statusDescription = options.statusDescription ?? "OK";
+
   return encodeMessageWithSections({
     correlation_id: correlationId,
     application_properties: {
-      "statusCode": 200,
-      "status-code": 200,
-      "statusDescription": "OK",
-      "status-description": "OK",
+      "statusCode": statusCode,
+      "status-code": statusCode,
+      "statusDescription": statusDescription,
+      "status-description": statusDescription,
     },
-    body: null,
+    body: options.body === undefined ? null : options.body,
   });
 }
 

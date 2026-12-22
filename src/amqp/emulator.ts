@@ -5,6 +5,8 @@ import type {
   PendingDelivery,
   QueueMessage,
   SessionFlowState,
+  SessionLock,
+  WaitingSessionAttach,
 } from "./types/emulator.js";
 import {
   concatBytes,
@@ -48,7 +50,8 @@ import {
   sendSaslOutcome,
 } from "./emulator/responders.js";
 import { AMQP_PROTOCOL_VERSION, isAmqpHeader, parseAmqpProtocolHeader } from "./frame.js";
-import type { AmqpFrame, ParsedDetach, ParsedDisposition, ParsedFlow, ParsedTransfer } from "./types/protocol.js";
+import type { AmqpFrame, ParsedAttach, ParsedDetach, ParsedDisposition, ParsedFlow, ParsedTransfer } from "./types/protocol.js";
+import type { ManagementResponseOptions } from "./messages/amqpMessageEncode.js";
 import {
   estimateBrokeredBatchSizeBytes,
   getMaxMessageSizeBytes,
@@ -67,6 +70,10 @@ type EmulatorOptions = {
 export class AmqpProtocolEmulator {
   private readonly connections = new Map<string, EmulatorConnection>();
   private readonly queues: Map<string, QueueMessage[]>;
+  private readonly topicSubscriptions = new Map<string, Set<string>>();
+  private readonly sessionLocks = new Map<string, SessionLock>();
+  private readonly sessionStates = new Map<string, Uint8Array>();
+  private readonly waitingSessionAttaches = new Map<string, WaitingSessionAttach>();
   private options: Required<EmulatorOptions> = {
     debugEnabled: false,
     lockDurationInMs: 2_000,
@@ -105,6 +112,59 @@ export class AmqpProtocolEmulator {
     };
   }
 
+  registerTopic(topicName: string): void {
+    const normalized = this.normalizeAddress(topicName);
+    if (!normalized) {
+      return;
+    }
+
+    if (!this.topicSubscriptions.has(normalized)) {
+      this.topicSubscriptions.set(normalized, new Set());
+    }
+  }
+
+  unregisterTopic(topicName: string): void {
+    const normalized = this.normalizeAddress(topicName);
+    if (!normalized) {
+      return;
+    }
+
+    const subs = this.topicSubscriptions.get(normalized);
+    if (subs) {
+      for (const subName of subs) {
+        const subPath = `${normalized}/Subscriptions/${subName}`;
+        this.deleteEntityData(subPath);
+        this.clearSessionStateForEntity(subPath);
+      }
+    }
+
+    this.topicSubscriptions.delete(normalized);
+    this.deleteEntityData(normalized);
+  }
+
+  registerSubscription(topicName: string, subscriptionName: string): void {
+    const normalizedTopic = this.normalizeAddress(topicName);
+    if (!normalizedTopic || !subscriptionName) {
+      return;
+    }
+
+    const subs = this.topicSubscriptions.get(normalizedTopic) ?? new Set<string>();
+    subs.add(subscriptionName);
+    this.topicSubscriptions.set(normalizedTopic, subs);
+  }
+
+  unregisterSubscription(topicName: string, subscriptionName: string): void {
+    const normalizedTopic = this.normalizeAddress(topicName);
+    if (!normalizedTopic || !subscriptionName) {
+      return;
+    }
+
+    this.topicSubscriptions.get(normalizedTopic)?.delete(subscriptionName);
+    const subPath = `${normalizedTopic}/Subscriptions/${subscriptionName}`;
+    this.deleteEntityData(subPath);
+    this.clearSessionStateForEntity(subPath);
+  }
+
   getQueueNames(): string[] {
     const names = new Set<string>();
     const addBaseName = (rawName: string) => {
@@ -112,7 +172,7 @@ export class AmqpProtocolEmulator {
         ? rawName.slice(0, -"/$DeadLetterQueue".length)
         : rawName;
 
-      if (!base || /\/Subscriptions\//i.test(base)) {
+      if (!base || /\/Subscriptions\//i.test(base) || this.topicSubscriptions.has(base)) {
         return;
       }
 
@@ -275,6 +335,7 @@ export class AmqpProtocolEmulator {
     sendClose(client, channel, { condition, description });
     connection.transportState = "CLOSE_SENT";
     this.clearAllPendingDeliveries(connection);
+    this.releaseSessionsForConnection(connection.id);
     connection.activeSessions.clear();
     connection.sessionFlowByChannel.clear();
     connection.linksByHandle.clear();
@@ -395,6 +456,7 @@ export class AmqpProtocolEmulator {
 
     sendEndWithError(client, channel, condition, description);
     this.clearPendingDeliveriesForChannel(connection, channel);
+    this.releaseSessionsForChannel(connection.id, channel);
     connection.activeSessions.delete(channel);
     connection.sessionFlowByChannel.delete(channel);
     connection.managementLinksBySession.delete(channel);
@@ -419,11 +481,214 @@ export class AmqpProtocolEmulator {
     const withoutPrefix = trimmed.replace(/^\/+/, "");
     const lower = withoutPrefix.toLowerCase();
 
+    let normalized = withoutPrefix;
     if (lower.startsWith("queues/")) {
-      return withoutPrefix.slice("queues/".length);
+      normalized = withoutPrefix.slice("queues/".length);
+    } else if (lower.startsWith("topics/")) {
+      normalized = withoutPrefix.slice("topics/".length);
     }
 
-    return withoutPrefix;
+    return normalized.replace(/\/subscriptions\//i, "/Subscriptions/");
+  }
+
+  private autoRegisterSubscriptionFromAddress(normalized: string): void {
+    const clean = normalized.endsWith("/$DeadLetterQueue")
+      ? normalized.slice(0, -"/$DeadLetterQueue".length)
+      : normalized;
+    const match = /^(.+)\/Subscriptions\/([^/]+)$/i.exec(clean);
+    if (!match) {
+      return;
+    }
+
+    this.registerSubscription(match[1], match[2]);
+  }
+
+  private sessionKey(entityPath: string, sessionId: string): string {
+    return `${entityPath}\0${sessionId}`;
+  }
+
+  private waitingAttachKey(connectionId: string, channel: number, handle: number): string {
+    return `${connectionId}:${channel}:${handle}`;
+  }
+
+  private isSessionLocked(entityPath: string, sessionId: string, now = Date.now()): boolean {
+    const lock = this.sessionLocks.get(this.sessionKey(entityPath, sessionId));
+    if (!lock) {
+      return false;
+    }
+
+    if (lock.expiresAt <= now) {
+      this.sessionLocks.delete(this.sessionKey(entityPath, sessionId));
+      return false;
+    }
+
+    return true;
+  }
+
+  private findNextAvailableSessionId(entityPath: string): string | undefined {
+    const queue = this.queues.get(entityPath);
+    if (!queue || queue.length === 0) {
+      return undefined;
+    }
+
+    const now = Date.now();
+    for (const message of queue) {
+      if (!message.sessionId) {
+        continue;
+      }
+
+      if (!this.isSessionLocked(entityPath, message.sessionId, now)) {
+        return message.sessionId;
+      }
+    }
+
+    return undefined;
+  }
+
+  private clearSessionStateForEntity(entityPath: string): void {
+    const prefix = `${entityPath}\0`;
+    for (const key of Array.from(this.sessionLocks.keys())) {
+      if (key.startsWith(prefix)) {
+        this.sessionLocks.delete(key);
+      }
+    }
+
+    for (const key of Array.from(this.sessionStates.keys())) {
+      if (key.startsWith(prefix)) {
+        this.sessionStates.delete(key);
+      }
+    }
+  }
+
+  private releaseSessionForLink(connectionId: string, channel: number, handle: number): void {
+    const affectedEntities = new Set<string>();
+    const waitKey = this.waitingAttachKey(connectionId, channel, handle);
+    this.waitingSessionAttaches.delete(waitKey);
+
+    for (const [key, lock] of Array.from(this.sessionLocks.entries())) {
+      if (lock.connectionId === connectionId && lock.channel === channel && lock.handle === handle) {
+        this.sessionLocks.delete(key);
+        affectedEntities.add(lock.entityPath);
+      }
+    }
+
+    for (const entityPath of affectedEntities) {
+      this.pumpWaitingSessionReceivers(entityPath);
+    }
+  }
+
+  private releaseSessionsForChannel(connectionId: string, channel: number): void {
+    const affectedEntities = new Set<string>();
+    for (const [key, waiting] of Array.from(this.waitingSessionAttaches.entries())) {
+      if (waiting.connectionId === connectionId && waiting.channel === channel) {
+        this.waitingSessionAttaches.delete(key);
+      }
+    }
+
+    for (const [key, lock] of Array.from(this.sessionLocks.entries())) {
+      if (lock.connectionId === connectionId && lock.channel === channel) {
+        this.sessionLocks.delete(key);
+        affectedEntities.add(lock.entityPath);
+      }
+    }
+
+    for (const entityPath of affectedEntities) {
+      this.pumpWaitingSessionReceivers(entityPath);
+    }
+  }
+
+  private releaseSessionsForConnection(connectionId: string): void {
+    const affectedEntities = new Set<string>();
+    for (const [key, waiting] of Array.from(this.waitingSessionAttaches.entries())) {
+      if (waiting.connectionId === connectionId) {
+        this.waitingSessionAttaches.delete(key);
+      }
+    }
+
+    for (const [key, lock] of Array.from(this.sessionLocks.entries())) {
+      if (lock.connectionId === connectionId) {
+        this.sessionLocks.delete(key);
+        affectedEntities.add(lock.entityPath);
+      }
+    }
+
+    for (const entityPath of affectedEntities) {
+      this.pumpWaitingSessionReceivers(entityPath);
+    }
+  }
+
+  private completeSessionAttach(
+    connection: EmulatorConnection,
+    client: ClientConnection,
+    channel: number,
+    entityPath: string,
+    attach: ParsedAttach,
+    sessionId: string,
+  ): void {
+    const handle = attach.handle ?? 0;
+    const linkKey = this.getLinkKey(channel, handle);
+    const receiveMode: LinkState["receiveMode"] = (attach.rcvSettleMode === 0 || attach.rcvSettleMode === undefined)
+      ? "receiveAndDelete"
+      : "peekLock";
+    const expiresAt = Date.now() + this.options.lockDurationInMs;
+
+    this.sessionLocks.set(this.sessionKey(entityPath, sessionId), {
+      entityPath,
+      sessionId,
+      connectionId: connection.id,
+      channel,
+      handle,
+      linkKey,
+      expiresAt,
+    });
+
+    connection.linksByHandle.set(linkKey, {
+      channel,
+      handle,
+      role: true,
+      deliveryCount: 0,
+      availableCredit: 0,
+      receiveMode,
+      name: attach.name,
+      sourceAddress: attach.sourceAddress,
+      targetAddress: attach.targetAddress,
+      sessionId,
+    });
+
+    sendAttachResponse(client, channel, attach, this.getMaxMessageSizeBytes(), {
+      sessionId,
+      lockedUntilMs: expiresAt,
+    });
+    sendFlow(client, channel);
+  }
+
+  private pumpWaitingSessionReceivers(entityPath: string): void {
+    for (const [key, waiting] of Array.from(this.waitingSessionAttaches.entries())) {
+      if (waiting.entityPath !== entityPath) {
+        continue;
+      }
+
+      const connection = this.connections.get(waiting.connectionId);
+      if (!connection || !this.canSendFrames(connection)) {
+        this.waitingSessionAttaches.delete(key);
+        continue;
+      }
+
+      const sessionId = this.findNextAvailableSessionId(entityPath);
+      if (!sessionId) {
+        return;
+      }
+
+      this.waitingSessionAttaches.delete(key);
+      this.completeSessionAttach(
+        connection,
+        waiting.client,
+        waiting.channel,
+        entityPath,
+        waiting.attach,
+        sessionId,
+      );
+    }
   }
 
   private getQueue(address: string | undefined): QueueMessage[] | undefined {
@@ -484,8 +749,8 @@ export class AmqpProtocolEmulator {
       return;
     }
 
-    const queue = this.getQueue(link.targetAddress ?? link.sourceAddress);
-    if (!queue) {
+    const target = this.normalizeAddress(link.targetAddress ?? link.sourceAddress);
+    if (!target) {
       return;
     }
 
@@ -524,7 +789,7 @@ export class AmqpProtocolEmulator {
       timeToLive = expiryRaw.getTime() - creationRaw.getTime();
     }
 
-    queue.push({
+    const message: QueueMessage = {
       messageId,
       body: decoded.body,
       contentType: typeof decoded.content_type === "string" ? decoded.content_type : undefined,
@@ -535,7 +800,33 @@ export class AmqpProtocolEmulator {
       timeToLive,
       applicationProperties: appProps,
       deliveryCount: 0,
-    });
+    };
+
+    const topicSubs = this.topicSubscriptions.get(target);
+    if (topicSubs) {
+      for (const subscriptionName of topicSubs) {
+        const subPath = `${target}/Subscriptions/${subscriptionName}`;
+        const subQueue = this.getQueue(subPath);
+        if (!subQueue) {
+          continue;
+        }
+
+        subQueue.push({
+          ...message,
+          applicationProperties: message.applicationProperties ? { ...message.applicationProperties } : undefined,
+        });
+        this.pumpWaitingSessionReceivers(subPath);
+      }
+      return;
+    }
+
+    const queue = this.getQueue(target);
+    if (!queue) {
+      return;
+    }
+
+    queue.push(message);
+    this.pumpWaitingSessionReceivers(target);
   }
 
   private encodeTagKey(tag: Uint8Array | undefined, deliveryId: number | undefined): string | undefined {
@@ -844,15 +1135,24 @@ export class AmqpProtocolEmulator {
     }
 
     const maxCount = link.availableCredit;
+    const queueName = this.normalizeAddress(link.sourceAddress ?? link.targetAddress);
+    if (!queueName) {
+      return;
+    }
 
     for (let index = 0; index < maxCount; index += 1) {
-      const next = queue.shift();
-      if (!next) {
-        return;
+      let next: QueueMessage | undefined;
+      if (link.sessionId !== undefined) {
+        const matchIndex = queue.findIndex((entry) => entry.sessionId === link.sessionId);
+        if (matchIndex === -1) {
+          return;
+        }
+        next = queue.splice(matchIndex, 1)[0];
+      } else {
+        next = queue.shift();
       }
 
-      const queueName = this.normalizeAddress(link.sourceAddress ?? link.targetAddress);
-      if (!queueName) {
+      if (!next) {
         return;
       }
 
@@ -918,6 +1218,7 @@ export class AmqpProtocolEmulator {
     }
 
     this.connections.delete(connectionId);
+    this.releaseSessionsForConnection(connectionId);
   }
 
   reset(): void {
@@ -926,6 +1227,10 @@ export class AmqpProtocolEmulator {
     }
 
     this.connections.clear();
+    this.topicSubscriptions.clear();
+    this.sessionLocks.clear();
+    this.sessionStates.clear();
+    this.waitingSessionAttaches.clear();
   }
 
   // --- Performative Handlers ---
@@ -1020,6 +1325,55 @@ export class AmqpProtocolEmulator {
         ? "receiveAndDelete"
         : "peekLock";
 
+      const isCbsAddress = attach.sourceAddress === "$cbs" || attach.targetAddress === "$cbs";
+      const isManagementAddress = (addr: string | undefined) => !!addr && addr.endsWith("/$management");
+
+      if (attach.role === true && attach.sourceAddress && !isCbsAddress && !isManagementAddress(attach.sourceAddress)) {
+        const normalizedSource = this.normalizeAddress(attach.sourceAddress);
+        if (normalizedSource) {
+          this.autoRegisterSubscriptionFromAddress(normalizedSource);
+
+          if (attach.hasSessionFilter) {
+            if (attach.sessionFilter !== undefined) {
+              if (this.isSessionLocked(normalizedSource, attach.sessionFilter)) {
+                connection.linksByHandle.set(linkKey, {
+                  channel,
+                  handle: attach.handle,
+                  role: true,
+                  deliveryCount: 0,
+                  availableCredit: 0,
+                  receiveMode,
+                  name: attach.name,
+                  sourceAddress: attach.sourceAddress,
+                  targetAddress: attach.targetAddress,
+                });
+                sendAttachResponse(client, channel, attach, this.getMaxMessageSizeBytes());
+                sendFlow(client, channel);
+                return;
+              }
+
+              this.completeSessionAttach(connection, client, channel, normalizedSource, attach, attach.sessionFilter);
+              return;
+            }
+
+            const nextSessionId = this.findNextAvailableSessionId(normalizedSource);
+            if (nextSessionId) {
+              this.completeSessionAttach(connection, client, channel, normalizedSource, attach, nextSessionId);
+              return;
+            }
+
+            this.waitingSessionAttaches.set(this.waitingAttachKey(connection.id, channel, attach.handle), {
+              connectionId: connection.id,
+              client,
+              channel,
+              entityPath: normalizedSource,
+              attach,
+            });
+            return;
+          }
+        }
+      }
+
       connection.linksByHandle.set(linkKey, {
         channel,
         handle: attach.handle,
@@ -1032,7 +1386,6 @@ export class AmqpProtocolEmulator {
         targetAddress: attach.targetAddress,
       });
 
-      const isCbsAddress = attach.sourceAddress === "$cbs" || attach.targetAddress === "$cbs";
       if (attach.role === false && isCbsAddress) {
         connection.cbsSender = { channel, handle: attach.handle };
         this.logDebug("[MSW AMQP] cbsSenderHandle", connection.cbsSender);
@@ -1043,7 +1396,6 @@ export class AmqpProtocolEmulator {
         this.logDebug("[MSW AMQP] cbsReceiverHandle", connection.cbsReceiver);
       }
 
-      const isManagementAddress = (addr: string | undefined) => !!addr && addr.endsWith("/$management");
       if (isManagementAddress(attach.targetAddress) || isManagementAddress(attach.sourceAddress)) {
         const mgmt = connection.managementLinksBySession.get(channel) ?? {};
         if (attach.role === false) {
@@ -1208,10 +1560,13 @@ export class AmqpProtocolEmulator {
       const mgmt = connection.managementLinksBySession.get(channel);
       if (mgmt?.receiver) {
         const correlationId: unknown = requestMessage?.message_id ?? requestMessage?.correlation_id ?? `${deliveryId}`;
+        const mgmtResponseOptions = this.handleManagementOperation(connection, link, operation, requestMessage);
 
         this.logDebug("[MSW AMQP] sending management response", {
           channel,
           correlationId,
+          operation,
+          statusCode: mgmtResponseOptions?.statusCode ?? 200,
         });
 
         const mgmtResponseDeliveryId = this.allocateOutboundDeliveryId(connection, mgmt.receiver.channel);
@@ -1221,6 +1576,7 @@ export class AmqpProtocolEmulator {
           mgmt.receiver.handle,
           mgmtResponseDeliveryId,
           correlationId,
+          mgmtResponseOptions,
         );
 
         const mgmtSession = connection.sessionFlowByChannel.get(mgmt.receiver.channel);
@@ -1310,9 +1666,88 @@ export class AmqpProtocolEmulator {
     }
   }
 
+  private handleManagementOperation(
+    connection: EmulatorConnection,
+    link: LinkState,
+    operation: unknown,
+    requestMessage: Record<string, unknown> | undefined,
+  ): ManagementResponseOptions | undefined {
+    if (
+      typeof operation !== "string"
+      || (operation !== "com.microsoft:get-session-state"
+        && operation !== "com.microsoft:set-session-state"
+        && operation !== "com.microsoft:renew-session-lock")
+    ) {
+      return undefined;
+    }
+
+    const rawAddress = link.targetAddress?.replace(/\/\$management$/i, "");
+    const entityPath = this.normalizeAddress(rawAddress);
+    const body = requestMessage?.body && typeof requestMessage.body === "object" && !Array.isArray(requestMessage.body)
+      ? requestMessage.body as Record<string, unknown>
+      : undefined;
+    const sessionId = typeof body?.["session-id"] === "string" ? body["session-id"] : undefined;
+
+    if (!entityPath || !sessionId) {
+      return {
+        statusCode: 400,
+        statusDescription: "Missing session-id",
+        body: null,
+      };
+    }
+
+    const key = this.sessionKey(entityPath, sessionId);
+    const lock = this.sessionLocks.get(key);
+    const ownsLock = !!lock && lock.connectionId === connection.id && lock.expiresAt > Date.now();
+
+    if (!ownsLock) {
+      return {
+        statusCode: 410,
+        statusDescription: "Session lock lost",
+        body: null,
+      };
+    }
+
+    if (operation === "com.microsoft:get-session-state") {
+      const state = this.sessionStates.get(key) ?? null;
+      return {
+        statusCode: 200,
+        statusDescription: "OK",
+        body: { "session-state": state },
+      };
+    }
+
+    if (operation === "com.microsoft:set-session-state") {
+      const rawState = body?.["session-state"];
+      if (rawState === null || rawState === undefined) {
+        this.sessionStates.delete(key);
+      } else if (rawState instanceof Uint8Array) {
+        this.sessionStates.set(key, rawState);
+      } else if (typeof rawState === "string") {
+        this.sessionStates.set(key, textEncoder.encode(rawState));
+      } else {
+        this.sessionStates.set(key, textEncoder.encode(JSON.stringify(rawState)));
+      }
+
+      return {
+        statusCode: 200,
+        statusDescription: "OK",
+        body: null,
+      };
+    }
+
+    lock.expiresAt = Date.now() + this.options.lockDurationInMs;
+    return {
+      statusCode: 200,
+      statusDescription: "OK",
+      body: { expiration: new Date(lock.expiresAt) },
+    };
+  }
+
   private handleClose(connection: EmulatorConnection, client: ClientConnection, channel: number): void {
     connection.transportState = "CLOSE_SENT";
     this.clearAllPendingDeliveries(connection);
+    this.releaseSessionsForConnection(connection.id);
     connection.activeSessions.clear();
     connection.sessionFlowByChannel.clear();
     connection.linksByHandle.clear();
@@ -1427,6 +1862,13 @@ export class AmqpProtocolEmulator {
     const handle = detach?.handle;
 
     if (typeof handle === "number") {
+      const waitKey = this.waitingAttachKey(connection.id, channel, handle);
+      if (this.waitingSessionAttaches.has(waitKey)) {
+        this.waitingSessionAttaches.delete(waitKey);
+        sendDetach(client, channel, handle, detach?.closed ?? true);
+        return;
+      }
+
       const linkKey = this.getLinkKey(channel, handle);
       if (!connection.linksByHandle.has(linkKey)) {
         this.endSessionWithError(
@@ -1440,6 +1882,7 @@ export class AmqpProtocolEmulator {
       }
 
       connection.linksByHandle.delete(linkKey);
+      this.releaseSessionForLink(connection.id, channel, handle);
 
       if (connection.cbsSender && connection.cbsSender.channel === channel && connection.cbsSender.handle === handle) {
         connection.cbsSender = undefined;
@@ -1459,6 +1902,7 @@ export class AmqpProtocolEmulator {
     }
 
     this.clearPendingDeliveriesForChannel(connection, channel);
+    this.releaseSessionsForChannel(connection.id, channel);
     connection.activeSessions.delete(channel);
     connection.sessionFlowByChannel.delete(channel);
     connection.managementLinksBySession.delete(channel);

@@ -1,4 +1,5 @@
 import type { ClientConnection } from "../emulator/client.js";
+import type { ParsedAttach } from "./protocol.js";
 
 export type QueueMessage = {
   messageId: string;
@@ -32,6 +33,25 @@ export type LinkState = {
   name?: string;
   sourceAddress?: string;
   targetAddress?: string;
+  sessionId?: string;
+};
+
+export type SessionLock = {
+  entityPath: string;
+  sessionId: string;
+  connectionId: string;
+  channel: number;
+  handle: number;
+  linkKey: string;
+  expiresAt: number;
+};
+
+export type WaitingSessionAttach = {
+  connectionId: string;
+  client: ClientConnection;
+  channel: number;
+  entityPath: string;
+  attach: ParsedAttach;
 };
 
 export type OngoingTransfer = {
