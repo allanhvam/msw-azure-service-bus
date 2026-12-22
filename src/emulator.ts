@@ -1,3 +1,7 @@
+import {
+  createServiceBusAdminService,
+  type ServiceBusAdminService,
+} from "./admin/adminService.js";
 import { AmqpProtocolEmulator } from "./amqp/emulator.js";
 import type { ClientConnection } from "./amqp/emulator/client.js";
 import { parseAmqpFrame } from "./amqp/frame.js";
@@ -26,6 +30,7 @@ export type EmulatorClientSession = {
 
 export type ServiceBusEmulator = {
   readonly protocol: AmqpProtocolEmulator;
+  readonly admin: ServiceBusAdminService;
   readonly verbose: boolean;
   setOptions: (options: ServiceBusOptions) => void;
   attachClient: (
@@ -42,6 +47,7 @@ function createConnectionId(): string {
 export function createServiceBusEmulator(options: ServiceBusOptions = {}): ServiceBusEmulator {
   const queues = new Map<string, QueueMessage[]>();
   const protocol = new AmqpProtocolEmulator(queues);
+  const admin = createServiceBusAdminService(protocol);
   let verbose = options.verbose ?? false;
 
   const applyOptions = (next: ServiceBusOptions) => {
@@ -66,6 +72,7 @@ export function createServiceBusEmulator(options: ServiceBusOptions = {}): Servi
 
   return {
     protocol,
+    admin,
     get verbose() {
       return verbose;
     },
@@ -99,6 +106,7 @@ export function createServiceBusEmulator(options: ServiceBusOptions = {}): Servi
     reset(): void {
       protocol.reset();
       queues.clear();
+      admin.reset();
     },
   };
 }

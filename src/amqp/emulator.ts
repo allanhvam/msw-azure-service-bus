@@ -97,6 +97,139 @@ export class AmqpProtocolEmulator {
     }
   }
 
+  getOptions(): { lockDurationInMs: number; maxDeliveryCount: number; tier: ServiceBusTier } {
+    return {
+      lockDurationInMs: this.options.lockDurationInMs,
+      maxDeliveryCount: this.options.maxDeliveryCount,
+      tier: this.options.tier,
+    };
+  }
+
+  getQueueNames(): string[] {
+    const names = new Set<string>();
+    const addBaseName = (rawName: string) => {
+      const base = rawName.endsWith("/$DeadLetterQueue")
+        ? rawName.slice(0, -"/$DeadLetterQueue".length)
+        : rawName;
+
+      if (!base || /\/Subscriptions\//i.test(base)) {
+        return;
+      }
+
+      names.add(base);
+    };
+
+    for (const key of this.queues.keys()) {
+      addBaseName(key);
+    }
+
+    for (const connection of this.connections.values()) {
+      for (const pending of connection.pendingDeliveries.values()) {
+        addBaseName(pending.queueName);
+      }
+    }
+
+    return Array.from(names);
+  }
+
+  private estimateStoredMessageBytes(message: QueueMessage): number {
+    let size = textEncoder.encode(message.messageId).byteLength;
+
+    if (typeof message.body === "string") {
+      size += textEncoder.encode(message.body).byteLength;
+    } else if (message.body instanceof Uint8Array) {
+      size += message.body.byteLength;
+    } else if (message.body !== undefined && message.body !== null) {
+      try {
+        size += textEncoder.encode(JSON.stringify(message.body)).byteLength;
+      } catch {
+        size += 64;
+      }
+    }
+
+    return size;
+  }
+
+  getEntityRuntimeStats(entityPath: string): {
+    exists: boolean;
+    activeMessageCount: number;
+    deadLetterMessageCount: number;
+    scheduledMessageCount: number;
+    sizeInBytes: number;
+  } {
+    const normalized = this.normalizeAddress(entityPath);
+    if (!normalized) {
+      return {
+        exists: false,
+        activeMessageCount: 0,
+        deadLetterMessageCount: 0,
+        scheduledMessageCount: 0,
+        sizeInBytes: 0,
+      };
+    }
+
+    const dlqName = this.getDeadLetterQueueName(normalized);
+    const activeQueue = this.queues.get(normalized);
+    const dlqQueue = this.queues.get(dlqName);
+    const now = Date.now();
+
+    let activeMessageCount = 0;
+    let scheduledMessageCount = 0;
+    let deadLetterMessageCount = 0;
+    let sizeInBytes = 0;
+    let hasPending = false;
+
+    if (activeQueue) {
+      for (const message of activeQueue) {
+        sizeInBytes += this.estimateStoredMessageBytes(message);
+        if (message.scheduledEnqueueTimeUtc && message.scheduledEnqueueTimeUtc.getTime() > now) {
+          scheduledMessageCount += 1;
+        } else {
+          activeMessageCount += 1;
+        }
+      }
+    }
+
+    if (dlqQueue) {
+      for (const message of dlqQueue) {
+        deadLetterMessageCount += 1;
+        sizeInBytes += this.estimateStoredMessageBytes(message);
+      }
+    }
+
+    for (const connection of this.connections.values()) {
+      for (const pending of connection.pendingDeliveries.values()) {
+        if (pending.queueName === normalized) {
+          hasPending = true;
+          activeMessageCount += 1;
+          sizeInBytes += this.estimateStoredMessageBytes(pending.message);
+        } else if (pending.queueName === dlqName) {
+          hasPending = true;
+          deadLetterMessageCount += 1;
+          sizeInBytes += this.estimateStoredMessageBytes(pending.message);
+        }
+      }
+    }
+
+    return {
+      exists: activeQueue !== undefined || dlqQueue !== undefined || hasPending,
+      activeMessageCount,
+      deadLetterMessageCount,
+      scheduledMessageCount,
+      sizeInBytes,
+    };
+  }
+
+  deleteEntityData(entityPath: string): void {
+    const normalized = this.normalizeAddress(entityPath);
+    if (!normalized) {
+      return;
+    }
+
+    this.queues.delete(normalized);
+    this.queues.delete(this.getDeadLetterQueueName(normalized));
+  }
+
   private getMaxMessageSizeBytes(): number {
     return getMaxMessageSizeBytes(this.options.tier);
   }

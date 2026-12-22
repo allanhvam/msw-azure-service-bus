@@ -1,4 +1,4 @@
-import { ws } from "msw";
+import { http, HttpResponse, ws } from "msw";
 import { parseServiceBusAmqpRequest, toBytes } from "./amqp/frame.js";
 import type { AmqpPerformative } from "./amqp/types/protocol.js";
 import { createServiceBusEmulator, type ServiceBusOptions } from "./emulator.js";
@@ -22,12 +22,66 @@ export type ServiceBusAmqpRequest = {
   };
 };
 
+function isServiceBusAdminRequest(request: Request, url: URL): boolean {
+  if (!url.searchParams.has("api-version")) {
+    return false;
+  }
+
+  const auth = request.headers.get("authorization") ?? "";
+  if (auth.startsWith("SharedAccessSignature ")) {
+    return true;
+  }
+
+  const contentType = request.headers.get("content-type") ?? "";
+  if (contentType.toLowerCase().includes("application/atom+xml")) {
+    return true;
+  }
+
+  const pathname = url.pathname.toLowerCase();
+  if (
+    pathname === "/$namespaceinfo"
+    || pathname === "/$resources/queues"
+    || pathname === "/$resources/topics"
+    || pathname.includes("/subscriptions")
+  ) {
+    return true;
+  }
+
+  return auth.startsWith("Bearer ") && url.hostname.toLowerCase().includes("servicebus");
+}
+
 export function handlers({ options = {} }: { options?: ServiceBusOptions } = {}) {
   const targetEmulator = createServiceBusEmulator(options);
 
   const serviceBusWs = ws.link(/^wss:\/\/.*\/\$servicebus\/websocket(?:\?.*)?$/);
 
+  const serviceBusAdminHttp = http.all(/^https:\/\/[^/]+\/.*$/, async ({ request }) => {
+    const url = new URL(request.url);
+    if (!isServiceBusAdminRequest(request, url)) {
+      return undefined;
+    }
+
+    const headers: Record<string, string | undefined> = {};
+    request.headers.forEach((value, key) => {
+      headers[key] = value;
+    });
+
+    const method = request.method.toUpperCase();
+    const body = method === "GET" || method === "HEAD" ? undefined : await request.text();
+
+    if (targetEmulator.verbose) {
+      console.log("[MSW ServiceBus] Admin request", { method, url: request.url });
+    }
+
+    const response = targetEmulator.admin.handleRequest({ method, url, headers, body });
+    return new HttpResponse(response.body, {
+      status: response.status,
+      headers: response.headers,
+    });
+  });
+
   return [
+    serviceBusAdminHttp,
     serviceBusWs.addEventListener("connection", ({ client }) => {
       const session = targetEmulator.attachClient(client);
 

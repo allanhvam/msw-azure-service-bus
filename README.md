@@ -89,3 +89,10 @@ await sender.close();
 await client.close();
 await server.close();
 ```
+
+## Administration API (`ServiceBusAdministrationClient`)
+
+Both MSW (`handlers()`) and `msw-azure-service-bus/tcp` emulate the Service Bus Atom XML Administration API for `ServiceBusAdministrationClient` (namespace properties, queues, topics, subscriptions, rules, and live message counts):
+
+- **MSW:** Works automatically with `handlers()` — instantiate `new ServiceBusAdministrationClient(connectionString)` directly.
+- **TCP:** Pass `admin: { port: 5300 }` (or `{ port: 0, tls: { key, cert } }` for HTTPS) to `createTcpServer(...)`, or use `createAdminServer(...)` from `msw-azure-service-bus/tcp`. The admin server shares the same live queue state as the AMQP TCP server.

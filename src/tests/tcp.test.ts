@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createConnection } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, test } from "node:test";
-import { ServiceBusClient } from "@azure/service-bus";
+import { ServiceBusAdministrationClient, ServiceBusClient } from "@azure/service-bus";
 import { concatBytes, encodeAmqpFrame, encodeDescribedList, encodeString } from "../amqp/codec.js";
 import { AMQP_HEADER_PREFIX } from "../amqp/frame.js";
 import { AmqpFrameReader } from "../amqp/frameReader.js";
@@ -197,6 +201,124 @@ describe("Raw AMQP TCP server (msw-azure-service-bus/tcp)", () => {
     } finally {
       await serverA.close();
       await serverB.close();
+    }
+  });
+
+  test("serves Administration HTTP API alongside raw AMQP TCP with live message counts", { timeout: 20_000 }, async () => {
+    const tcpServer = await createTcpServer({
+      port: 0,
+      admin: { port: 0 },
+    });
+    const queueName = makeQueueName("tcp-admin-http");
+
+    try {
+      assert.ok(tcpServer.adminPort && tcpServer.adminPort > 0);
+      assert.ok(tcpServer.adminUrl?.startsWith("http://127.0.0.1:"));
+      assert.ok(tcpServer.adminConnectionString);
+
+      const adminClient = new ServiceBusAdministrationClient(tcpServer.adminConnectionString);
+      adminClient.pipeline.addPolicy({
+        name: "httpRewritePolicy",
+        sendRequest(request, next) {
+          request.url = request.url.replace(/^https:/, "http:");
+          request.allowInsecureConnection = true;
+          return next(request);
+        },
+      });
+
+      await adminClient.createQueue(queueName, { maxDeliveryCount: 6 });
+
+      const sbClient = new ServiceBusClient(tcpServer.connectionString);
+      try {
+        const sender = sbClient.createSender(queueName);
+        await sender.sendMessages([
+          { messageId: "tcp-admin-1", body: "payload-1" },
+          { messageId: "tcp-admin-2", body: "payload-2" },
+        ]);
+        await sender.close();
+
+        const runtime = await adminClient.getQueueRuntimeProperties(queueName);
+        assert.equal(runtime.activeMessageCount, 2);
+        assert.equal(runtime.deadLetterMessageCount, 0);
+        assert.equal(runtime.totalMessageCount, 2);
+
+        const receiver = sbClient.createReceiver(queueName, { receiveMode: "receiveAndDelete" });
+        const messages = await receiver.receiveMessages(2, { maxWaitTimeInMs: 5_000 });
+        await receiver.close();
+        assert.equal(messages.length, 2);
+
+        const afterDrain = await adminClient.getQueueRuntimeProperties(queueName);
+        assert.equal(afterDrain.activeMessageCount, 0);
+        assert.equal(afterDrain.totalMessageCount, 0);
+      } finally {
+        await sbClient.close();
+      }
+    } finally {
+      await tcpServer.close();
+    }
+  });
+
+  test("serves Administration HTTPS API directly for ServiceBusAdministrationClient when TLS is configured", { timeout: 20_000 }, async () => {
+    const certDir = mkdtempSync(join(tmpdir(), "sb-admin-tls-"));
+    const keyPath = join(certDir, "key.pem");
+    const certPath = join(certDir, "cert.pem");
+
+    try {
+      execFileSync("openssl", [
+        "req",
+        "-x509",
+        "-newkey",
+        "rsa:2048",
+        "-keyout",
+        keyPath,
+        "-out",
+        certPath,
+        "-days",
+        "1",
+        "-nodes",
+        "-subj",
+        "/CN=127.0.0.1",
+        "-addext",
+        "subjectAltName=IP:127.0.0.1",
+      ], { stdio: "ignore" });
+
+      const tls = {
+        key: readFileSync(keyPath),
+        cert: readFileSync(certPath),
+      };
+
+      const tcpServer = await createTcpServer({
+        port: 0,
+        admin: { port: 0, tls },
+      });
+      const queueName = makeQueueName("tcp-admin-https");
+
+      try {
+        assert.ok(tcpServer.adminUrl?.startsWith("https://127.0.0.1:"));
+        assert.ok(tcpServer.adminConnectionString);
+
+        const adminClient = new ServiceBusAdministrationClient(tcpServer.adminConnectionString, {
+          tlsOptions: { ca: tls.cert },
+        });
+
+        await adminClient.createQueue(queueName);
+        const sbClient = new ServiceBusClient(tcpServer.connectionString);
+        try {
+          const sender = sbClient.createSender(queueName);
+          await sender.sendMessages({ messageId: "tls-1", body: "secure-admin" });
+          await sender.close();
+
+          const runtime = await adminClient.getQueueRuntimeProperties(queueName);
+          assert.equal(runtime.activeMessageCount, 1);
+          assert.equal(runtime.totalMessageCount, 1);
+        } finally {
+          await sbClient.close();
+        }
+      } finally {
+        await tcpServer.close();
+      }
+    } finally {
+      rmSync(certDir, { recursive: true, force: true });
     }
   });
 });
