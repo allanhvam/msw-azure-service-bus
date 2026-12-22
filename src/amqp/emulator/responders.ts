@@ -74,7 +74,7 @@ export function sendOpen(client: ClientConnection, channel: number): void {
 }
 
 export function sendBegin(client: ClientConnection, channel: number): void {
-  const performative = encodeDescribedList(0x11, [encodeUInt(channel), encodeUInt(1), encodeUInt(5000), encodeUInt(5000)]);
+  const performative = encodeDescribedList(0x11, [encodeUShort(channel), encodeUInt(1), encodeUInt(5000), encodeUInt(5000)]);
   sendBinary(client, encodeAmqpFrame(channel, performative));
 }
 
@@ -114,11 +114,13 @@ export function sendDisposition(client: ClientConnection, channel: number, deliv
 }
 
 export function sendDispositionAck(client: ClientConnection, channel: number, first: number, last: number): void {
+  const acceptedState = encodeDescribedList(0x24, []);
   const performative = encodeDescribedList(0x15, [
     encodeBoolean(false),
     encodeUInt(first),
     encodeUInt(last),
     encodeBoolean(true),
+    acceptedState,
   ]);
 
   sendBinary(client, encodeAmqpFrame(channel, performative));
@@ -208,7 +210,7 @@ export function sendEndWithError(
 }
 
 export function sendSaslMechanisms(client: ClientConnection): void {
-  const performative = encodeDescribedList(0x40, [encodeSymbolArray(["ANONYMOUS", "PLAIN"])]);
+  const performative = encodeDescribedList(0x40, [encodeSymbolArray(["ANONYMOUS", "PLAIN", "MSSBCBS"])]);
   sendBinary(client, encodeAmqpFrame(0, performative, 1));
 }
 
@@ -231,10 +233,10 @@ export function sendAttachResponse(
 ): void {
   const handleValue = attach.handle ?? 0;
   const responseRole = !(attach.role ?? false);
+  const rcvSettleMode = attach.rcvSettleMode === 1 ? 1 : 0;
 
-  // Source always carries the queue address regardless of role
-  const sourceAddress = responseRole ? attach.targetAddress : attach.sourceAddress;
-  const targetAddress = responseRole ? undefined : attach.targetAddress;
+  const sourceAddress = attach.sourceAddress;
+  const targetAddress = attach.targetAddress;
 
   const defaultReleasedOutcome = encodeDescribedList(0x26, []);
   const supportedOutcomes = encodeSymbolArray([
@@ -280,12 +282,12 @@ export function sendAttachResponse(
     encodeUInt(handleValue),
     encodeBoolean(responseRole),
     encodeUByte(0),
-    encodeUByte(0),
+    encodeUByte(rcvSettleMode),
     source,
     target,
     encodeNull(),
     encodeNull(),
-    encodeNull(),
+    responseRole ? encodeNull() : encodeUInt(0),
     encodeULong(maxMessageSizeBytes),
   ];
 

@@ -5,15 +5,35 @@ import {
   encodeDescribedList,
   encodeNull,
   encodeString,
+  encodeSymbol,
   encodeUInt,
 } from "../protocol/primitives.js";
+
+const SIGNED_INT32_MARKER = Symbol("amqp-int32");
+
+type SignedInt32Value = {
+  [SIGNED_INT32_MARKER]: true;
+  value: number;
+};
+
+function amqpInt32(value: number): SignedInt32Value {
+  return { [SIGNED_INT32_MARKER]: true, value };
+}
+
+function isSignedInt32Value(value: unknown): value is SignedInt32Value {
+  return typeof value === "object" && value !== null && SIGNED_INT32_MARKER in value;
+}
+
+function encodeInt32Full(value: number): Uint8Array {
+  return new Uint8Array([0x71, (value >>> 24) & 0xff, (value >>> 16) & 0xff, (value >>> 8) & 0xff, value & 0xff]);
+}
 
 function encodeInt32(value: number): Uint8Array {
   if (value >= -128 && value <= 127) {
     return new Uint8Array([0x54, value & 0xff]);
   }
 
-  return new Uint8Array([0x71, (value >>> 24) & 0xff, (value >>> 16) & 0xff, (value >>> 8) & 0xff, value & 0xff]);
+  return encodeInt32Full(value);
 }
 
 function encodeFloat64(value: number): Uint8Array {
@@ -39,12 +59,12 @@ function encodeTimestamp(ms: number): Uint8Array {
   return bytes;
 }
 
-function encodeMapEntries(entries: Array<[string, unknown]>): Uint8Array {
+function encodeMapEntries(entries: Array<[string, unknown]>, keyEncoder: (key: string) => Uint8Array = encodeString): Uint8Array {
   if (entries.length === 0) {
     return new Uint8Array([0xc1, 0x01, 0x00]);
   }
 
-  const encodedEntries = entries.flatMap(([key, value]) => [encodeString(key), encodeAmqpValue(value)]);
+  const encodedEntries = entries.flatMap(([key, value]) => [keyEncoder(key), encodeAmqpValue(value)]);
   const body = concatBytes(...encodedEntries);
   const count = entries.length * 2;
 
@@ -159,6 +179,10 @@ function encodeAmqpValue(value: unknown): Uint8Array {
     return bytes;
   }
 
+  if (isSignedInt32Value(value)) {
+    return encodeInt32Full(value.value);
+  }
+
   if (value instanceof Uint8Array) {
     return encodeBinary(value);
   }
@@ -179,13 +203,18 @@ function encodeAmqpValue(value: unknown): Uint8Array {
 }
 
 function encodeMessageWithSections(message: {
+  delivery_count?: number;
+  ttl?: number;
   message_id?: unknown;
+  subject?: string;
   correlation_id?: unknown;
   content_type?: unknown;
   absolute_expiry_time?: number;
   creation_time?: number;
   group_id?: string;
   body?: unknown;
+  body_section_type?: "data" | "sequence" | "value";
+  raw_data_body?: Uint8Array;
   message_annotations?: Record<string, unknown>;
   application_properties?: Record<string, unknown>;
 }): Uint8Array {
@@ -195,12 +224,24 @@ function encodeMessageWithSections(message: {
     return concatBytes(new Uint8Array([0x00, 0x53, descriptorCode]), value);
   };
 
+  if (message.delivery_count !== undefined || message.ttl !== undefined) {
+    sections.push(encodeDescribedList(0x70, [
+      encodeNull(),                                                           // [0] durable
+      encodeNull(),                                                           // [1] priority
+      message.ttl !== undefined ? encodeUInt(message.ttl) : encodeNull(),     // [2] ttl
+      encodeNull(),                                                           // [3] first-acquirer
+      encodeUInt(message.delivery_count ?? 0),                                // [4] delivery-count
+    ]));
+  }
+
   if (message.message_annotations && Object.keys(message.message_annotations).length > 0) {
-    sections.push(encodeDescribedValue(0x72, encodeMapEntries(Object.entries(message.message_annotations))));
+    // AMQP 1.0 message-annotations (0x72) keys must be symbols (or ulongs), not strings.
+    sections.push(encodeDescribedValue(0x72, encodeMapEntries(Object.entries(message.message_annotations), encodeSymbol)));
   }
 
   const hasProperties =
     message.message_id !== undefined
+    || message.subject !== undefined
     || message.correlation_id !== undefined
     || message.content_type !== undefined
     || message.absolute_expiry_time !== undefined
@@ -209,21 +250,23 @@ function encodeMessageWithSections(message: {
 
   if (hasProperties) {
     sections.push(encodeDescribedList(0x73, [
-      encodeAmqpValue(message.message_id ?? null),        // [0] message-id
-      encodeNull(),                                         // [1] user-id
-      encodeNull(),                                         // [2] to
-      encodeNull(),                                         // [3] subject
-      encodeNull(),                                         // [4] reply-to
-      encodeAmqpValue(message.correlation_id ?? null),      // [5] correlation-id
-      encodeAmqpValue(message.content_type ?? null),        // [6] content-type
-      encodeNull(),                                         // [7] content-encoding
-      message.absolute_expiry_time !== undefined            // [8] absolute-expiry-time
+      encodeAmqpValue(message.message_id ?? null),                            // [0] message-id
+      encodeNull(),                                                           // [1] user-id
+      encodeNull(),                                                           // [2] to
+      encodeAmqpValue(message.subject ?? null),                               // [3] subject
+      encodeNull(),                                                           // [4] reply-to
+      encodeAmqpValue(message.correlation_id ?? null),                        // [5] correlation-id
+      typeof message.content_type === "string"                                // [6] content-type (AMQP symbol)
+        ? encodeSymbol(message.content_type)
+        : encodeNull(),
+      encodeNull(),                                                           // [7] content-encoding
+      message.absolute_expiry_time !== undefined                              // [8] absolute-expiry-time
         ? encodeTimestamp(message.absolute_expiry_time)
         : encodeNull(),
-      message.creation_time !== undefined                   // [9] creation-time
+      message.creation_time !== undefined                                     // [9] creation-time
         ? encodeTimestamp(message.creation_time)
         : encodeNull(),
-      message.group_id !== undefined                        // [10] group-id
+      message.group_id !== undefined                                          // [10] group-id
         ? encodeAmqpValue(message.group_id)
         : encodeNull(),
     ]));
@@ -233,7 +276,13 @@ function encodeMessageWithSections(message: {
     sections.push(encodeDescribedValue(0x74, encodeMapEntries(Object.entries(message.application_properties))));
   }
 
-  if (message.body !== undefined) {
+  if (message.raw_data_body instanceof Uint8Array) {
+    sections.push(encodeDescribedValue(0x75, encodeBinary(message.raw_data_body)));
+  } else if (message.body_section_type === "sequence" && Array.isArray(message.body)) {
+    sections.push(encodeDescribedValue(0x76, encodeList(message.body)));
+  } else if (message.body instanceof Uint8Array && message.body_section_type !== "value") {
+    sections.push(encodeDescribedValue(0x75, encodeBinary(message.body)));
+  } else if (message.body !== undefined) {
     sections.push(encodeDescribedValue(0x77, encodeAmqpValue(message.body)));
   }
 
@@ -244,7 +293,7 @@ export function encodeCbsResponseMessage(correlationId: unknown): Uint8Array {
   const cbsMessage = {
     correlation_id: correlationId,
     application_properties: {
-      "status-code": 202,
+      "status-code": amqpInt32(202),
       "status-description": "Accepted",
     },
     body: "cbs-ok",
@@ -269,8 +318,8 @@ export function encodeManagementResponseMessage(
   return encodeMessageWithSections({
     correlation_id: correlationId,
     application_properties: {
-      "statusCode": statusCode,
-      "status-code": statusCode,
+      "statusCode": amqpInt32(statusCode),
+      "status-code": amqpInt32(statusCode),
       "statusDescription": statusDescription,
       "status-description": statusDescription,
     },
@@ -281,10 +330,14 @@ export function encodeManagementResponseMessage(
 export function encodeAmqpMessage(message: {
   messageId: string;
   body: unknown;
+  bodySectionType?: "data" | "sequence" | "value";
+  rawDataBody?: Uint8Array;
+  subject?: string;
   contentType?: string;
   correlationId?: string;
   sessionId?: string;
   timeToLive?: number;
+  deliveryCount?: number;
   messageAnnotations?: Record<string, unknown>;
   applicationProperties?: Record<string, unknown>;
 }): Uint8Array {
@@ -297,13 +350,18 @@ export function encodeAmqpMessage(message: {
   }
 
   return encodeMessageWithSections({
+    delivery_count: message.deliveryCount ?? 0,
+    ttl: typeof message.timeToLive === "number" && message.timeToLive > 0 ? message.timeToLive : undefined,
     message_id: message.messageId,
+    subject: message.subject,
     correlation_id: message.correlationId,
     content_type: message.contentType,
     group_id: message.sessionId,
     absolute_expiry_time: absoluteExpiryTime,
     creation_time: creationTime,
     body: message.body,
+    body_section_type: message.bodySectionType,
+    raw_data_body: message.rawDataBody,
     message_annotations: message.messageAnnotations,
     application_properties: message.applicationProperties,
   });

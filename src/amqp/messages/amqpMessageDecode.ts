@@ -7,6 +7,7 @@ const MESSAGE_SECTION_DESCRIPTOR_CODES = new Set([0x70, 0x71, 0x72, 0x73, 0x74, 
 type ParsedMessageSections = {
   message: Record<string, unknown>;
   bodySections: unknown[];
+  bodySectionType?: "data" | "sequence" | "value";
 };
 
 function stripTrailingNulls(values: unknown[]): unknown[] {
@@ -39,6 +40,7 @@ function resolveDescriptorCode(payload: Uint8Array, offset: number): number | un
 function parseMessageSections(payload: Uint8Array): ParsedMessageSections | undefined {
   const message: Record<string, unknown> = {};
   const bodySections: unknown[] = [];
+  let bodySectionType: "data" | "sequence" | "value" | undefined;
 
   let offset = 0;
   while (offset < payload.length) {
@@ -65,6 +67,10 @@ function parseMessageSections(payload: Uint8Array): ParsedMessageSections | unde
       const properties = stripTrailingNulls(sectionValue);
       if (properties.length > 0) {
         message.message_id = properties[0];
+      }
+      // [3] subject (string) — maps to Service Bus subject / Label
+      if (properties.length > 3 && properties[3] != null) {
+        message.subject = properties[3];
       }
       if (properties.length > 5) {
         message.correlation_id = properties[5];
@@ -95,10 +101,15 @@ function parseMessageSections(payload: Uint8Array): ParsedMessageSections | unde
 
       message.application_properties = sectionValue;
     } else if (descriptorCode === 0x75) {
+      bodySectionType = "data";
       if (sectionValue instanceof Uint8Array) {
         bodySections.push(sectionValue);
       }
-    } else if (descriptorCode === 0x76 || descriptorCode === 0x77) {
+    } else if (descriptorCode === 0x76) {
+      bodySectionType = "sequence";
+      bodySections.push(sectionValue);
+    } else if (descriptorCode === 0x77) {
+      bodySectionType = "value";
       bodySections.push(sectionValue);
     }
 
@@ -108,6 +119,7 @@ function parseMessageSections(payload: Uint8Array): ParsedMessageSections | unde
   return {
     message,
     bodySections,
+    bodySectionType,
   };
 }
 
@@ -117,11 +129,17 @@ function buildDecodedMessage(payload: Uint8Array): Record<string, unknown> | und
     return undefined;
   }
 
-  const { message, bodySections } = parsed;
+  const { message, bodySections, bodySectionType } = parsed;
+  if (bodySectionType) {
+    message.body_section_type = bodySectionType;
+  }
 
   if (bodySections.length === 1) {
     const singleBody = bodySections[0];
     if (singleBody instanceof Uint8Array) {
+      if (bodySectionType === "data") {
+        message.raw_data_body = singleBody;
+      }
       const textBody = textDecoder.decode(singleBody);
       try {
         message.body = JSON.parse(textBody) as unknown;
@@ -135,6 +153,9 @@ function buildDecodedMessage(payload: Uint8Array): Record<string, unknown> | und
     const binarySections = bodySections.every((value) => value instanceof Uint8Array);
     if (binarySections) {
       const combined = concatBytes(...(bodySections as Uint8Array[]));
+      if (bodySectionType === "data") {
+        message.raw_data_body = combined;
+      }
       const textBody = textDecoder.decode(combined);
       try {
         message.body = JSON.parse(textBody) as unknown;

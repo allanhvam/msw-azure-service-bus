@@ -763,9 +763,17 @@ export class AmqpProtocolEmulator {
       ? decoded.message_id
       : `mock-${Date.now()}-${Math.random().toString(16).slice(2)}`;
 
+    const subject = typeof decoded.subject === "string" ? decoded.subject : undefined;
     const correlationId = typeof decoded.correlation_id === "string" ? decoded.correlation_id : undefined;
     const sessionId = typeof decoded.group_id === "string" ? decoded.group_id : undefined;
     const partitionKey = typeof decoded.reply_to_group_id === "string" ? decoded.reply_to_group_id : undefined;
+    const bodySectionType =
+      decoded.body_section_type === "data"
+      || decoded.body_section_type === "sequence"
+      || decoded.body_section_type === "value"
+        ? decoded.body_section_type
+        : undefined;
+    const rawDataBody = decoded.raw_data_body instanceof Uint8Array ? decoded.raw_data_body : undefined;
 
     const annotations = decoded.message_annotations && typeof decoded.message_annotations === "object"
       ? decoded.message_annotations as Record<string, unknown>
@@ -792,6 +800,9 @@ export class AmqpProtocolEmulator {
     const message: QueueMessage = {
       messageId,
       body: decoded.body,
+      bodySectionType,
+      rawDataBody,
+      subject,
       contentType: typeof decoded.content_type === "string" ? decoded.content_type : undefined,
       correlationId,
       sessionId,
@@ -1077,10 +1088,11 @@ export class AmqpProtocolEmulator {
     const isPeekLock = link.receiveMode === "peekLock";
     const encodedMessage = encodeAmqpMessage({
       ...message,
+      deliveryCount: message.deliveryCount,
       messageAnnotations: {
         "x-opt-delivery-count": message.deliveryCount,
-        ...(isPeekLock ? { "x-opt-locked-until": Date.now() + this.options.lockDurationInMs } : {}),
-        ...(message.scheduledEnqueueTimeUtc ? { "x-opt-scheduled-enqueue-time": message.scheduledEnqueueTimeUtc.getTime() } : {}),
+        ...(isPeekLock ? { "x-opt-locked-until": new Date(Date.now() + this.options.lockDurationInMs) } : {}),
+        ...(message.scheduledEnqueueTimeUtc ? { "x-opt-scheduled-enqueue-time": message.scheduledEnqueueTimeUtc } : {}),
         ...(message.partitionKey ? { "x-opt-partition-key": message.partitionKey } : {}),
       },
       applicationProperties: {
@@ -1089,7 +1101,8 @@ export class AmqpProtocolEmulator {
         ...(message.deadLetterDescription ? { DeadLetterErrorDescription: message.deadLetterDescription } : {}),
       },
     });
-    const deliveryTag = textEncoder.encode(`msg-${deliveryId}`);
+    // Service Bus represents peek-lock delivery tags as 16-byte GUID lock tokens.
+    const deliveryTag = crypto.getRandomValues(new Uint8Array(16));
 
     const performative = encodeDescribedList(0x14, [
       encodeUInt(link.handle),

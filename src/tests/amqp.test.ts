@@ -2,11 +2,14 @@ import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 
 import {
+  decodeTransferMessage,
   encodeAmqpFrame,
   encodeAmqpMessage,
   encodeBinary,
   encodeBoolean,
+  encodeCbsResponseMessage,
   encodeDescribedList,
+  encodeManagementResponseMessage,
   encodeNull,
   encodeString,
   encodeUByte,
@@ -14,6 +17,7 @@ import {
   parseFlowFrame,
   parseTransferFrame,
 } from "../amqp/codec.js";
+import { decodeAmqpValue } from "../amqp/protocol/decodeAmqpValue.js";
 import { AmqpProtocolEmulator } from "../amqp/emulator.js";
 import { parseAmqpFrame } from "../amqp/frame.js";
 import { getMaxMessageSizeBytes } from "../amqp/messages/message-size.js";
@@ -1033,5 +1037,227 @@ describe("AMQP emulator protocol conformance", () => {
     assert.equal(deadLetterQueue.length, 1);
     assert.equal(deadLetterQueue[0].messageId, "reject-1");
     assert.equal(deadLetterQueue[0].deadLetterReason, "DeadLettered");
+  });
+
+  test("advertises MSSBCBS SASL mechanism and encodes Begin remote-channel as ushort", () => {
+    const emulator = new AmqpProtocolEmulator(new Map());
+    const sentFrames: Uint8Array[] = [];
+    const client = createStubClient(sentFrames);
+
+    emulator.createConnection("wire-sasl-begin");
+    emulator.handleMessage("wire-sasl-begin", client, createProtocolHeader(0x03, 1, 0, 0), undefined);
+
+    const saslFrame = sentFrames.map((bytes) => parseAmqpFrame(bytes)).find((frame) => frame?.performative === "sasl-mechanisms");
+    assert.ok(saslFrame);
+    assert.equal(containsAscii(saslFrame.body, "MSSBCBS"), true);
+
+    emulator.handleMessage("wire-sasl-begin", client, createProtocolHeader(0x00, 1, 0, 0), undefined);
+    emulator.handleMessage("wire-sasl-begin", client, undefined, parseAmqpFrame(createOpenFrame()));
+    emulator.handleMessage("wire-sasl-begin", client, undefined, parseAmqpFrame(createBeginFrame(7)));
+
+    const beginFrame = sentFrames.map((bytes) => parseAmqpFrame(bytes)).find((frame) => frame?.performative === "begin");
+    assert.ok(beginFrame);
+    // Described list 0x00 0x53 0x11 <list8 0xc0 size count> <ushort 0x60 0x00 0x07>
+    assert.equal(beginFrame.body[6], 0x60);
+    assert.equal((beginFrame.body[7] << 8) | beginFrame.body[8], 7);
+  });
+
+  test("encodes Attach responses with initial-delivery-count, rcv-settle-mode, and target, and Disposition ack with Accepted state", () => {
+    const queues = new Map<string, Array<{ messageId: string; body: unknown; deliveryCount: number }>>();
+    const queueName = "wire-attach-disp";
+    queues.set(queueName, [{ messageId: "m-1", body: "hello", deliveryCount: 0 }]);
+
+    const emulator = new AmqpProtocolEmulator(queues as Map<string, never[]>);
+    const sentFrames: Uint8Array[] = [];
+    const client = createStubClient(sentFrames);
+
+    // Sender link attach -> broker responds as receiver with populated target (0x29)
+    bootstrapSenderLink({
+      emulator,
+      connectionId: "wire-sender",
+      client,
+      channel: 1,
+      handle: 0,
+      queueName,
+    });
+    const senderAttachResp = getFirstAttachFrameBody(sentFrames);
+    assert.ok(senderAttachResp);
+    const parsedSenderAttach = decodeAmqpValue(senderAttachResp, 0)?.value as { value: unknown[] };
+    assert.equal(parsedSenderAttach.value[2], true); // role = receiver
+    const targetTerminus = parsedSenderAttach.value[6] as { descriptor: number; value: unknown[] } | null;
+    assert.ok(targetTerminus);
+    assert.equal(targetTerminus.descriptor, 0x29);
+    assert.equal(targetTerminus.value[0], queueName);
+
+    // Receiver link attach (peekLock) -> broker responds as sender with initial-delivery-count = 0 and rcv-settle-mode = 1
+    sentFrames.length = 0;
+    bootstrapReceiverLink({
+      emulator,
+      connectionId: "wire-receiver",
+      client,
+      channel: 2,
+      handle: 1,
+      queueName,
+      receiveMode: "peekLock",
+    });
+    const receiverAttachResp = getFirstAttachFrameBody(sentFrames);
+    assert.ok(receiverAttachResp);
+    const parsedReceiverAttach = decodeAmqpValue(receiverAttachResp, 0)?.value as { value: unknown[] };
+    assert.equal(parsedReceiverAttach.value[2], false); // role = sender
+    assert.equal(parsedReceiverAttach.value[4], 1); // rcv-settle-mode = second (peekLock)
+    assert.equal(parsedReceiverAttach.value[9], 0); // initial-delivery-count = 0
+
+    // Disposition ack must include Accepted (0x24) outcome
+    const flowBaseline = sentFrames.length;
+    emulator.handleMessage(
+      "wire-receiver",
+      client,
+      undefined,
+      parseAmqpFrame(createFlowFrame({ channel: 2, handle: 1, deliveryCount: 0, linkCredit: 1 })),
+    );
+    const deliveryId = getFirstTransferDeliveryId(sentFrames.slice(flowBaseline));
+    assert.equal(typeof deliveryId, "number");
+
+    const dispBaseline = sentFrames.length;
+    emulator.handleMessage(
+      "wire-receiver",
+      client,
+      undefined,
+      parseAmqpFrame(createDispositionFrame({ channel: 2, role: true, first: deliveryId as number, state: "accepted", settled: true })),
+    );
+    const ackFrame = sentFrames
+      .slice(dispBaseline)
+      .map((bytes) => parseAmqpFrame(bytes))
+      .find((frame) => frame?.performative === "disposition");
+    assert.ok(ackFrame);
+    const parsedAck = decodeAmqpValue(ackFrame.body, 0)?.value as { value: unknown[] };
+    const ackState = parsedAck.value[4] as { descriptor: number } | undefined;
+    assert.equal(ackState?.descriptor, 0x24);
+  });
+
+  test("encodes CBS and management status-code properties as signed int32 (0x71)", () => {
+    const cbsBytes = encodeCbsResponseMessage("corr-cbs");
+    const mgmtBytes = encodeManagementResponseMessage("corr-mgmt", { statusCode: 410, statusDescription: "Session lock lost" });
+
+    const findStatusCodeFormat = (payload: Uint8Array, keyName: string): number => {
+      const keyPattern = new Uint8Array([0xa1, keyName.length, ...new TextEncoder().encode(keyName)]);
+      for (let i = 0; i <= payload.length - keyPattern.length - 1; i += 1) {
+        if (keyPattern.every((byte, idx) => payload[i + idx] === byte)) {
+          return payload[i + keyPattern.length];
+        }
+      }
+      return -1;
+    };
+
+    assert.equal(findStatusCodeFormat(cbsBytes, "status-code"), 0x71);
+    assert.equal(findStatusCodeFormat(mgmtBytes, "status-code"), 0x71);
+    assert.equal(findStatusCodeFormat(mgmtBytes, "statusCode"), 0x71);
+  });
+
+  test("delivers 16-byte delivery-tag, AMQP header, symbol annotations & content-type, timestamp locked-until, subject, and lossless Data (0x75) body", () => {
+    const queues = new Map();
+    const queueName = "wire-delivery-format";
+    const emulator = new AmqpProtocolEmulator(queues);
+    const sentFrames: Uint8Array[] = [];
+    const client = createStubClient(sentFrames);
+
+    bootstrapSenderLink({
+      emulator,
+      connectionId: "wire-delivery-sender",
+      client,
+      channel: 1,
+      handle: 0,
+      queueName,
+    });
+
+    const rawJsonBytes = new TextEncoder().encode(JSON.stringify({ ok: true }));
+    const outboundPayload = encodeAmqpMessage({
+      messageId: "wire-msg-1",
+      subject: "order.placed",
+      contentType: "application/json",
+      body: rawJsonBytes,
+      bodySectionType: "data",
+      rawDataBody: rawJsonBytes,
+    });
+
+    emulator.handleMessage(
+      "wire-delivery-sender",
+      client,
+      undefined,
+      parseAmqpFrame(createTransferFrame({
+        channel: 1,
+        handle: 0,
+        deliveryId: 0,
+        deliveryTag: "send-tag-1",
+        payload: outboundPayload,
+      })),
+    );
+
+    sentFrames.length = 0;
+    bootstrapReceiverLink({
+      emulator,
+      connectionId: "wire-delivery-receiver",
+      client,
+      channel: 2,
+      handle: 1,
+      queueName,
+      receiveMode: "peekLock",
+    });
+
+    const baseline = sentFrames.length;
+    emulator.handleMessage(
+      "wire-delivery-receiver",
+      client,
+      undefined,
+      parseAmqpFrame(createFlowFrame({ channel: 2, handle: 1, deliveryCount: 0, linkCredit: 1 })),
+    );
+
+    const transferFrame = sentFrames
+      .slice(baseline)
+      .map((bytes) => parseAmqpFrame(bytes))
+      .find((frame) => frame?.performative === "transfer");
+    assert.ok(transferFrame);
+
+    const parsedTransfer = parseTransferFrame(transferFrame.body);
+    assert.ok(parsedTransfer?.payload);
+    // 16-byte GUID lock token
+    assert.equal(parsedTransfer.deliveryTag?.length, 16);
+
+    const payload = parsedTransfer.payload;
+    // Starts with AMQP header section (0x00 0x53 0x70)
+    assert.deepEqual(Array.from(payload.slice(0, 3)), [0x00, 0x53, 0x70]);
+
+    // Helper to locate a byte sequence in payload
+    const indexOfBytes = (haystack: Uint8Array, needle: Uint8Array): number => {
+      for (let i = 0; i <= haystack.length - needle.length; i += 1) {
+        if (needle.every((b, idx) => haystack[i + idx] === b)) {
+          return i;
+        }
+      }
+      return -1;
+    };
+
+    // message-annotations keys encoded as AMQP symbol (0xa3)
+    const enc = new TextEncoder();
+    const deliveryCountKey = new Uint8Array([0xa3, 20, ...enc.encode("x-opt-delivery-count")]);
+    const lockedUntilKey = new Uint8Array([0xa3, 18, ...enc.encode("x-opt-locked-until")]);
+    assert.ok(indexOfBytes(payload, deliveryCountKey) >= 0);
+    const lockedUntilIdx = indexOfBytes(payload, lockedUntilKey);
+    assert.ok(lockedUntilIdx >= 0);
+    // x-opt-locked-until value encoded as AMQP timestamp (0x83)
+    assert.equal(payload[lockedUntilIdx + lockedUntilKey.length], 0x83);
+
+    // content-type encoded as AMQP symbol (0xa3)
+    const contentTypeSym = new Uint8Array([0xa3, 16, ...enc.encode("application/json")]);
+    assert.ok(indexOfBytes(payload, contentTypeSym) >= 0);
+
+    // Body section is Data (0x00 0x53 0x75)
+    assert.ok(indexOfBytes(payload, new Uint8Array([0x00, 0x53, 0x75])) >= 0);
+
+    // Decoded subject and body match losslessly
+    const decoded = decodeTransferMessage(payload);
+    assert.equal(decoded?.subject, "order.placed");
+    assert.deepEqual(decoded?.body, { ok: true });
+    assert.deepEqual(decoded?.raw_data_body, rawJsonBytes);
   });
 });

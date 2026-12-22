@@ -4,6 +4,9 @@ import type { ParsedAttach } from "./protocol.js";
 export type QueueMessage = {
   messageId: string;
   body: unknown;
+  bodySectionType?: "data" | "sequence" | "value";
+  rawDataBody?: Uint8Array;
+  subject?: string;
   contentType?: string;
   correlationId?: string;
   sessionId?: string;
