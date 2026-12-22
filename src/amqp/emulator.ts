@@ -1,4 +1,5 @@
 import type {
+  AmqpMessageId,
   EmulatorConnection,
   LinkState,
   OngoingTransfer,
@@ -193,7 +194,11 @@ export class AmqpProtocolEmulator {
   }
 
   private estimateStoredMessageBytes(message: QueueMessage): number {
-    let size = textEncoder.encode(message.messageId).byteLength;
+    let size = typeof message.messageId === "string"
+      ? textEncoder.encode(message.messageId).byteLength
+      : message.messageId instanceof Uint8Array
+        ? message.messageId.byteLength
+        : 8;
 
     if (typeof message.body === "string") {
       size += textEncoder.encode(message.body).byteLength;
@@ -740,6 +745,19 @@ export class AmqpProtocolEmulator {
     });
   }
 
+  private toAmqpMessageId(value: unknown): AmqpMessageId | undefined {
+    if (
+      typeof value === "string"
+      || typeof value === "number"
+      || typeof value === "bigint"
+      || value instanceof Uint8Array
+    ) {
+      return value;
+    }
+
+    return undefined;
+  }
+
   private enqueueFromTransfer(
     link: LinkState | undefined,
     transfer: ParsedTransfer,
@@ -759,12 +777,11 @@ export class AmqpProtocolEmulator {
       return;
     }
 
-    const messageId = typeof decoded.message_id === "string"
-      ? decoded.message_id
-      : `mock-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+    const messageId: AmqpMessageId = this.toAmqpMessageId(decoded.message_id)
+      ?? `mock-${Date.now()}-${Math.random().toString(16).slice(2)}`;
 
     const subject = typeof decoded.subject === "string" ? decoded.subject : undefined;
-    const correlationId = typeof decoded.correlation_id === "string" ? decoded.correlation_id : undefined;
+    const correlationId = this.toAmqpMessageId(decoded.correlation_id);
     const sessionId = typeof decoded.group_id === "string" ? decoded.group_id : undefined;
     const partitionKey = typeof decoded.reply_to_group_id === "string" ? decoded.reply_to_group_id : undefined;
     const bodySectionType =
@@ -1359,9 +1376,13 @@ export class AmqpProtocolEmulator {
                   name: attach.name,
                   sourceAddress: attach.sourceAddress,
                   targetAddress: attach.targetAddress,
+                  detaching: true,
                 });
                 sendAttachResponse(client, channel, attach, this.getMaxMessageSizeBytes());
-                sendFlow(client, channel);
+                sendDetach(client, channel, attach.handle, true, {
+                  condition: "com.microsoft:session-cannot-be-locked",
+                  description: `The requested session '${attach.sessionFilter}' cannot be accepted because it is already locked.`,
+                });
                 return;
               }
 
@@ -1883,7 +1904,8 @@ export class AmqpProtocolEmulator {
       }
 
       const linkKey = this.getLinkKey(channel, handle);
-      if (!connection.linksByHandle.has(linkKey)) {
+      const existingLink = connection.linksByHandle.get(linkKey);
+      if (!existingLink) {
         this.endSessionWithError(
           connection,
           client,
@@ -1905,7 +1927,9 @@ export class AmqpProtocolEmulator {
         connection.cbsReceiver = undefined;
       }
 
-      sendDetach(client, channel, handle, detach?.closed ?? true);
+      if (!existingLink.detaching) {
+        sendDetach(client, channel, handle, detach?.closed ?? true);
+      }
     }
   }
 

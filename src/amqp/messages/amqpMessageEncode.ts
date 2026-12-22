@@ -8,6 +8,7 @@ import {
   encodeSymbol,
   encodeUInt,
 } from "../protocol/primitives.js";
+import { isAmqpUuid } from "../protocol/decodeAmqpValue.js";
 
 const SIGNED_INT32_MARKER = Symbol("amqp-int32");
 
@@ -183,6 +184,10 @@ function encodeAmqpValue(value: unknown): Uint8Array {
     return encodeInt32Full(value.value);
   }
 
+  if (isAmqpUuid(value)) {
+    return concatBytes(new Uint8Array([0x98]), value);
+  }
+
   if (value instanceof Uint8Array) {
     return encodeBinary(value);
   }
@@ -328,13 +333,13 @@ export function encodeManagementResponseMessage(
 }
 
 export function encodeAmqpMessage(message: {
-  messageId: string;
+  messageId: string | number | bigint | Uint8Array;
   body: unknown;
   bodySectionType?: "data" | "sequence" | "value";
   rawDataBody?: Uint8Array;
   subject?: string;
   contentType?: string;
-  correlationId?: string;
+  correlationId?: string | number | bigint | Uint8Array;
   sessionId?: string;
   timeToLive?: number;
   deliveryCount?: number;

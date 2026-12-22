@@ -1,14 +1,16 @@
 import type { ClientConnection } from "../emulator/client.js";
 import type { ParsedAttach } from "./protocol.js";
 
+export type AmqpMessageId = string | number | bigint | Uint8Array;
+
 export type QueueMessage = {
-  messageId: string;
+  messageId: AmqpMessageId;
   body: unknown;
   bodySectionType?: "data" | "sequence" | "value";
   rawDataBody?: Uint8Array;
   subject?: string;
   contentType?: string;
-  correlationId?: string;
+  correlationId?: AmqpMessageId;
   sessionId?: string;
   partitionKey?: string;
   scheduledEnqueueTimeUtc?: Date;
@@ -37,6 +39,7 @@ export type LinkState = {
   sourceAddress?: string;
   targetAddress?: string;
   sessionId?: string;
+  detaching?: boolean;
 };
 
 export type SessionLock = {

@@ -17,7 +17,7 @@ import {
   parseFlowFrame,
   parseTransferFrame,
 } from "../amqp/codec.js";
-import { decodeAmqpValue } from "../amqp/protocol/decodeAmqpValue.js";
+import { decodeAmqpValue, isAmqpUuid, tagAmqpUuid } from "../amqp/protocol/decodeAmqpValue.js";
 import { AmqpProtocolEmulator } from "../amqp/emulator.js";
 import { parseAmqpFrame } from "../amqp/frame.js";
 import { getMaxMessageSizeBytes } from "../amqp/messages/message-size.js";
@@ -1259,5 +1259,102 @@ describe("AMQP emulator protocol conformance", () => {
     assert.equal(decoded?.subject, "order.placed");
     assert.deepEqual(decoded?.body, { ok: true });
     assert.deepEqual(decoded?.raw_data_body, rawJsonBytes);
+  });
+
+  test("echoes snd-settle-mode on Attach response, preserves UUID (0x98) message-id/correlation-id, and emits Detach with session-cannot-be-locked", () => {
+    // 1. Echo snd-settle-mode = 1 on receiver Attach response
+    const emulator = new AmqpProtocolEmulator(new Map());
+    const sentFrames: Uint8Array[] = [];
+    const client = createStubClient(sentFrames);
+
+    emulator.createConnection("wire-snd-settle");
+    emulator.handleMessage("wire-snd-settle", client, createProtocolHeader(0x00, 1, 0, 0), undefined);
+    emulator.handleMessage("wire-snd-settle", client, undefined, parseAmqpFrame(createOpenFrame()));
+    emulator.handleMessage("wire-snd-settle", client, undefined, parseAmqpFrame(createBeginFrame(1)));
+
+    const source = encodeDescribedList(0x28, [encodeString("q-snd-settle"), encodeNull(), encodeNull(), encodeNull(), encodeBoolean(false)]);
+    const attachWithSndSettled = encodeAmqpFrame(
+      1,
+      encodeDescribedList(0x12, [
+        encodeString("receiver-q-snd-settle"),
+        encodeUInt(0),
+        encodeBoolean(true),
+        encodeUByte(1), // snd-settle-mode = settled
+        encodeUByte(0), // rcv-settle-mode = first
+        source,
+      ]),
+    );
+    emulator.handleMessage("wire-snd-settle", client, undefined, parseAmqpFrame(attachWithSndSettled));
+    const attachBody = getFirstAttachFrameBody(sentFrames);
+    assert.ok(attachBody);
+    const parsedAttach = decodeAmqpValue(attachBody, 0)?.value as { value: unknown[] };
+    assert.equal(parsedAttach.value[3], 1);
+
+    // 2. UUID (0x98) correlation-id and message-id round-trip as 0x98 (not 0xa0 binary)
+    const uuidBytes = new Uint8Array([
+      0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80,
+      0x90, 0xa0, 0xb0, 0xc0, 0xd0, 0xe0, 0xf0, 0x01,
+    ]);
+    const taggedUuid = tagAmqpUuid(uuidBytes);
+    const mgmtPayload = encodeManagementResponseMessage(taggedUuid);
+    const decodedMgmt = decodeTransferMessage(mgmtPayload);
+    assert.equal(isAmqpUuid(decodedMgmt?.correlation_id), true);
+    assert.deepEqual(new Uint8Array(decodedMgmt?.correlation_id as Uint8Array), uuidBytes);
+
+    const msgPayload = encodeAmqpMessage({
+      messageId: taggedUuid,
+      correlationId: taggedUuid,
+      body: "uuid-test",
+    });
+    const decodedMsg = decodeTransferMessage(msgPayload);
+    assert.equal(isAmqpUuid(decodedMsg?.message_id), true);
+    assert.equal(isAmqpUuid(decodedMsg?.correlation_id), true);
+    assert.deepEqual(new Uint8Array(decodedMsg?.message_id as Uint8Array), uuidBytes);
+
+    // 3. Locked specific session emits Detach with com.microsoft:session-cannot-be-locked
+    const encodeSessionAttach = (channel: number, handle: number, sessionId: string) => {
+      const filterKey = new Uint8Array([0xa3, 28, ...new TextEncoder().encode("com.microsoft:session-filter")]);
+      const filterVal = encodeString(sessionId);
+      const filterBody = new Uint8Array([...filterKey, ...filterVal]);
+      const filterMap = new Uint8Array([0xc1, filterBody.length + 1, 2, ...filterBody]);
+      const sessionSource = encodeDescribedList(0x28, [
+        encodeString("q-session-lock"),
+        encodeNull(),
+        encodeNull(),
+        encodeNull(),
+        encodeBoolean(false),
+        encodeNull(),
+        encodeNull(),
+        filterMap,
+      ]);
+      return encodeAmqpFrame(
+        channel,
+        encodeDescribedList(0x12, [
+          encodeString(`session-rcvr-${handle}`),
+          encodeUInt(handle),
+          encodeBoolean(true),
+          encodeUByte(0),
+          encodeUByte(1),
+          sessionSource,
+        ]),
+      );
+    };
+
+    emulator.handleMessage("wire-snd-settle", client, undefined, parseAmqpFrame(encodeSessionAttach(1, 5, "s-locked")));
+    const rejectBaseline = sentFrames.length;
+    emulator.handleMessage("wire-snd-settle", client, undefined, parseAmqpFrame(encodeSessionAttach(1, 6, "s-locked")));
+
+    const detachFrame = sentFrames
+      .slice(rejectBaseline)
+      .map((bytes) => parseAmqpFrame(bytes))
+      .find((frame) => frame?.performative === "detach");
+    assert.ok(detachFrame);
+    assert.equal(containsAscii(detachFrame.body, "com.microsoft:session-cannot-be-locked"), true);
+
+    // Client reply Detach should cleanly clean up without triggering an End error
+    const ackBaseline = sentFrames.length;
+    const clientDetach = encodeAmqpFrame(1, encodeDescribedList(0x16, [encodeUInt(6), encodeBoolean(true)]));
+    emulator.handleMessage("wire-snd-settle", client, undefined, parseAmqpFrame(clientDetach));
+    assert.equal(sentFrames.slice(ackBaseline).length, 0);
   });
 });

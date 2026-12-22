@@ -2,6 +2,17 @@ import type { ParsedAmqpValue } from "../types/protocol.js";
 
 const textDecoder = new TextDecoder();
 
+const amqpUuids = new WeakSet<Uint8Array>();
+
+export function tagAmqpUuid(bytes: Uint8Array): Uint8Array {
+  amqpUuids.add(bytes);
+  return bytes;
+}
+
+export function isAmqpUuid(value: unknown): value is Uint8Array {
+  return value instanceof Uint8Array && value.length === 16 && amqpUuids.has(value);
+}
+
 export function readUInt8(bytes: Uint8Array, offset: number): number | undefined {
   if (offset >= bytes.length) {
     return undefined;
@@ -239,7 +250,7 @@ function decodeArrayElement(bytes: Uint8Array, offset: number, constructorCode: 
   }
   if (constructorCode === 0x98) {
     if (offset + 15 >= bytes.length) return undefined;
-    return { value: bytes.slice(offset, offset + 16), nextOffset: offset + 16 };
+    return { value: tagAmqpUuid(bytes.slice(offset, offset + 16)), nextOffset: offset + 16 };
   }
 
   // Variable-width 1-byte length prefix (vbin8, str8, sym8)
@@ -487,7 +498,7 @@ export function decodeAmqpValue(bytes: Uint8Array, offset: number): ParsedAmqpVa
       return undefined;
     }
 
-    return { value: bytes.slice(offset + 1, offset + 17), nextOffset: offset + 17 };
+    return { value: tagAmqpUuid(bytes.slice(offset + 1, offset + 17)), nextOffset: offset + 17 };
   }
 
   // --- binary (vbin8 0xa0, vbin32 0xb0) ---

@@ -183,8 +183,24 @@ export function sendClose(
   sendBinary(client, encodeAmqpFrame(channel, performative));
 }
 
-export function sendDetach(client: ClientConnection, channel: number, handle: number, closed: boolean): void {
-  const performative = encodeDescribedList(0x16, [encodeUInt(handle), encodeBoolean(closed)]);
+export function sendDetach(
+  client: ClientConnection,
+  channel: number,
+  handle: number,
+  closed: boolean,
+  error?: { condition: string; description?: string },
+): void {
+  const fields: Uint8Array[] = [encodeUInt(handle), encodeBoolean(closed)];
+  if (error) {
+    const errorFields: Uint8Array[] = [encodeSymbol(error.condition)];
+    if (error.description) {
+      errorFields.push(encodeString(error.description));
+    }
+
+    fields.push(encodeDescribedList(0x1d, errorFields));
+  }
+
+  const performative = encodeDescribedList(0x16, fields);
   sendBinary(client, encodeAmqpFrame(channel, performative));
 }
 
@@ -233,6 +249,7 @@ export function sendAttachResponse(
 ): void {
   const handleValue = attach.handle ?? 0;
   const responseRole = !(attach.role ?? false);
+  const sndSettleMode = attach.sndSettleMode === 1 || attach.sndSettleMode === 2 ? attach.sndSettleMode : 0;
   const rcvSettleMode = attach.rcvSettleMode === 1 ? 1 : 0;
 
   const sourceAddress = attach.sourceAddress;
@@ -281,7 +298,7 @@ export function sendAttachResponse(
     encodeString(attach.name ?? "msw-link"),
     encodeUInt(handleValue),
     encodeBoolean(responseRole),
-    encodeUByte(0),
+    encodeUByte(sndSettleMode),
     encodeUByte(rcvSettleMode),
     source,
     target,
